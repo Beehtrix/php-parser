@@ -1045,6 +1045,17 @@ containsNew = maybe False getAny . queryExpr (\case
   ExprArrowFunction {}   -> Just (Any False)
   _                      -> Nothing)
 
+-- | Whether an initializer holds a non-@static@ closure outside any nested
+-- closure body. PHP permits closures in constant expressions only in their
+-- @static@ form ("Closures in constant expressions must be static"). A static
+-- closure answers @Just (Any False)@, so its body (a separate scope) is left
+-- unvisited, exactly as 'containsNew' treats it.
+containsNonStaticClosure :: Expr a -> Bool
+containsNonStaticClosure = maybe False getAny . queryExpr (\case
+  ExprClosure _ _ _ isStatic _ _ _ _ -> Just (Any (not isStatic))
+  ExprArrowFunction {}               -> Just (Any False)
+  _                                  -> Nothing)
+
 -- | Top-level constant declaration statement.
 -- Unlike class member constants, global constants forbid visibility modifiers,
 -- 'final', type annotations, and reserved keywords as names.
@@ -1117,6 +1128,8 @@ parseParamInContext pCtx = withSpan $ do
   when (isThisVarName var) $
     modifierError "Cannot use $this as parameter"
   mDef <- optional (symbol "=" *> Flow.deferParentCheck parseExpr)
+  when (maybe False containsNonStaticClosure mDef) $
+    modifierError "Closures in constant expressions must be static"
   hasHooks <- (True <$ lookAhead (symbol "{")) <|> pure False
   hooks <- if hasHooks
     then do
@@ -1228,6 +1241,11 @@ checkMember ctx member = do
     MemberConst cd
       | any (containsNew . snd) (constItems cd) ->
           forbidden "New expressions are not supported in this context"
+      | any (containsNonStaticClosure . snd) (constItems cd) ->
+          forbidden "Closures in constant expressions must be static"
+    MemberProperty (PropertyDecl _ _ _ _ items _)
+      | any (maybe False containsNonStaticClosure . snd) items ->
+          forbidden "Closures in constant expressions must be static"
     _ -> pure ()
   case (ctx, member) of
     (EnumContext enumName isBacked, MemberEnumCase (EnumCase _ _ (Ident _ caseName) mVal)) -> do

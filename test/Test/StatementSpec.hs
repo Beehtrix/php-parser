@@ -1862,6 +1862,35 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php class C { const A = static function () { return new MyClass; }; }"
         ]
 
+  , testCase "Reject a non-static closure in a constant expression (Issue #463)" $ do
+      let rejected =
+            [ "<?php class C { public const X = function () {}; }"
+            , "<?php class C { const Y = [function () {}]; }"
+            , "<?php interface I { const X = function () {}; }"
+            , "<?php trait T { const X = function () {}; }"
+            , "<?php enum E { const X = function () {}; }"
+            , "<?php function f($x = function () {}) {}"
+            , "<?php class C { public function __construct(public $x = function () {}) {} }"
+            , "<?php class C { public $x = function () {}; }"
+            , "<?php class C { public $x = 1, $y = function () {}; }"
+            , "<?php $o = new class { public $x = function () {}; };"
+            ]
+      forM_ rejected $ \src ->
+        case parseProgram "test.php" src of
+          Left err ->
+            assertBool ("expected non-static-closure diagnostic for: " ++ show src)
+              (maybe False (T.isInfixOf "Closures in constant expressions must be static") (errorCustom err))
+          Right _ -> assertFailure ("expected non-static-closure rejection for: " ++ show src)
+      mapM_ assertParsesOk
+        [ "<?php class C { public const X = static function () {}; }"
+        , "<?php function f($x = static function () {}) {}"
+        , "<?php class C { public $x = static function () {}; }"
+        , "<?php class C { public static $x = static function () {}; }"
+        , "<?php class C { const A = static function () { return function () {}; }; }"
+        , "<?php class C { public function f() { return function () {}; } }"
+        , "<?php function f() { $g = function () {}; return $g; }"
+        ]
+
   , testCase "Reject untyped readonly properties and constructor promotion (Issue #204)" $ do
       mapM_ assertParsesFail
         [ "<?php class Foo { public readonly $bar; }"
