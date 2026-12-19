@@ -1882,6 +1882,14 @@ statementTests = testGroup "Statement & Declaration Specifications"
             , "<?php function f($x = false ?: function () {}) {}"
             , "<?php function f($x = true && function ($y = function () {}) {}) {}"
             , "<?php function f($x = static function ($y = function () {}) {}) {}"
+            , "<?php function f($x = [] || function () {}) {}"
+            , "<?php function f($x = [1] && function () {}) {}"
+            , "<?php function f($x = [] ? 1 : function () {}) {}"
+            , "<?php function f($x = static function () { class C { public $y = function () {}; } }) {}"
+            , "<?php class C { public const X = static function () { class D { public $y = function () {}; } }; }"
+            , "<?php class C { public $x = static function () { class D { public $y = function () {}; } }; }"
+            , "<?php class C { public $x = static function ($y = function () {}) {}; }"
+            , "<?php class C { public const X = static function ($y = function () {}) {}; }"
             ]
       forM_ rejected $ \src ->
         case parseProgram "test.php" src of
@@ -1908,7 +1916,20 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = (true && false) && function () {}) {}"
         , "<?php function f($x = false && function ($y = function () {}) {}) {}"
         , "<?php function f($x = <<<'TXT'\n0\nTXT\n&& function () {}) {}"
+        , "<?php function f($x = [] && function () {}) {}"
+        , "<?php function f($x = [1] || function () {}) {}"
+        , "<?php function f($x = [] ? function () {} : 1) {}"
+        , "<?php function f($x = false && function () { class C { public $y = function () {}; } }) {}"
+        , "<?php class C { public const X = false && function () { class D { public $y = function () {}; } }; }"
+        , "<?php class C { public $x = false && function () { class D { public $y = function () {}; } }; }"
+        , "<?php class C { public const X = false && static function ($y = function () {}) {}; }"
         ]
+      assertParsesOk $
+        "<?php function f($x = "
+          <> T.concat (replicate 30 "static function ($y = ")
+          <> "1"
+          <> T.concat (replicate 30 ") {}")
+          <> ") {}"
 
   , testCase "Reject untyped readonly properties and constructor promotion (Issue #204)" $ do
       mapM_ assertParsesFail

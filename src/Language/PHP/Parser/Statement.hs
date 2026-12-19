@@ -27,7 +27,7 @@ import qualified Language.PHP.Parser.Megaparsec as M
 import qualified Text.Megaparsec.Char as C
 
 import Language.PHP.AST
-import Language.PHP.Fold (queryExpr, queryStmt, transformExpr, allParamsExpr)
+import Language.PHP.Fold (queryExpr, queryStmt, transformExpr, allExprs, allParamsExpr, foldStmt)
 import Language.PHP.Span (Span (..), SourcePos (..), combineSpans)
 import Language.PHP.Parser.Lexer
 import qualified Language.PHP.Parser.ControlFlow as Flow
@@ -1015,6 +1015,16 @@ parseConstItemWith parseName = do
   val <- parseExpr
   pure (name, val)
 
+-- | Class constant item. Member-initializer checks inside the initializer are
+-- deferred until the enclosing expression has been pruned, just like parameter
+-- default checks.
+parseClassConstItemWith :: Parser (Ident Span) -> Parser (Ident Span, Expr Span)
+parseClassConstItemWith parseName = do
+  name <- parseName
+  _ <- symbol "="
+  val <- withSuppressedParamDefaultCheck parseExpr
+  pure (name, val)
+
 -- | Class member constant declaration (supports visibility, final, and typed constants PHP 8.3).
 parseConstDecl :: Parser (ConstDecl Span)
 parseConstDecl = withSpan $ do
@@ -1028,7 +1038,7 @@ parseConstDecl = withSpan $ do
     Just typ | Just bad <- disallowedConstantType typ ->
       modifierError ("Class constant cannot have type " <> T.unpack bad)
     _ -> pure ()
-  items <- parseConstItemWith classConstantIdentifier `M.sepBy1` comma
+  items <- parseClassConstItemWith classConstantIdentifier `M.sepBy1` comma
   _ <- semi
   pure (\sp -> ConstDecl sp attrs vis isFinal mType items)
 
@@ -1104,6 +1114,7 @@ pruneFoldedConstantBranches = transformExpr prune
 constTruthy :: Expr a -> Maybe Bool
 constTruthy (ExprLit _ lit) = literalTruthy lit
 constTruthy (ExprUnary _ OpBoolNot e) = not <$> constTruthy e
+constTruthy (ExprArray _ items) = Just (not (null items))
 constTruthy _ = Nothing
 
 literalTruthy :: Literal a -> Maybe Bool
@@ -1119,17 +1130,72 @@ literalTruthy = \case
   where
     stringTruthy s = not (T.null s) && s /= "0"
 
+-- | Whether a surviving expression contains a class-like declaration whose
+-- constant initializer still holds a non-static closure. Member checks for
+-- declarations parsed while a constant-expression initializer is being read
+-- are deferred until the enclosing expression has been pruned.
+hasDeferredMemberClosure :: Expr a -> Bool
+hasDeferredMemberClosure expr =
+  any anonClassMemberClosure (allExprs pruned)
+    || any stmtListHasClosure (statementLists pruned)
+  where
+    pruned = pruneFoldedConstantBranches expr
+    anonClassMemberClosure = \case
+      ExprNewAnonClass _ _ _ _ _ _ members -> classMembersHaveClosure members
+      _ -> False
+    statementLists e =
+      [ stmts
+      | node <- allExprs e
+      , stmts <- statementsOf node
+      ]
+    statementsOf = \case
+      ExprClosure _ _ _ _ _ _ _ stmts -> [stmts]
+      ExprNewAnonClass _ _ _ _ _ _ members -> concatMap memberStatements members
+      _ -> []
+    memberStatements = \case
+      MemberMethod md -> maybe [] (: []) (methodBody md)
+      MemberProperty pd -> [ss | hook <- propHooks pd, HookBlock ss <- [hookBody hook]]
+      MemberConst _ -> []
+      MemberTraitUse _ -> []
+      MemberEnumCase _ -> []
+    stmtListHasClosure stmts =
+      any (\stmt -> getAny (foldStmt (\s -> Any (stmtHasClosure s)) stmt)) stmts
+    stmtHasClosure = \case
+      StmtClass cd -> classMembersHaveClosure (classMembers cd)
+      StmtInterface id' -> classMembersHaveClosure (ifaceMembers id')
+      StmtTrait td -> classMembersHaveClosure (traitMembers td)
+      StmtEnum ed -> classMembersHaveClosure (enumMembers ed)
+      _ -> False
+    classMembersHaveClosure = any memberHasClosure
+    memberHasClosure = \case
+      MemberConst cd -> any (containsNonStaticClosure . snd) (constItems cd)
+      MemberProperty pd -> any (maybe False containsNonStaticClosure . snd) (propItems pd)
+      MemberMethod _ -> False
+      MemberTraitUse _ -> False
+      MemberEnumCase _ -> False
+
+-- | Whether a surviving constant-expression initializer holds a deferred
+-- closure diagnostic: a nested parameter default with a non-static closure,
+-- or a class-like declaration whose member initializer has one.
+hasDeferredClosureProblem :: Expr a -> Bool
+hasDeferredClosureProblem expr =
+  any nestedDefaultHasClosure (allParamsExpr pruned)
+    || hasDeferredMemberClosure pruned
+  where
+    pruned = pruneFoldedConstantBranches expr
+    nestedDefaultHasClosure param = maybe False containsNonStaticClosure (paramDefault param)
+
 -- | Diagnose a non-static closure in a parameter default. Folded constant
--- branches are pruned first; nested defaults are checked only in closures that
--- survive that pruning.
+-- branches are pruned first; nested defaults and deferred member checks are
+-- traversed once over the surviving expression.
 paramDefaultProblem :: Expr a -> Maybe String
 paramDefaultProblem expr
-  | containsNonStaticClosure expr = Just "Closures in constant expressions must be static"
-  | otherwise = foldr (\candidate result -> candidate <|> result) Nothing
-      [ paramDefaultProblem defaultValue
-      | param <- allParamsExpr (pruneFoldedConstantBranches expr)
-      , Just defaultValue <- [paramDefault param]
-      ]
+  | containsNonStaticClosure pruned = Just message
+  | hasDeferredClosureProblem pruned = Just message
+  | otherwise = Nothing
+  where
+    pruned = pruneFoldedConstantBranches expr
+    message = "Closures in constant expressions must be static"
 
 -- | Whether a literal expression is @null@; 'Nothing' for non-literals.
 constIsNull :: Expr a -> Maybe Bool
@@ -1139,6 +1205,7 @@ constIsNull (ExprLit _ lit) = constTruthyLit lit
     constTruthyLit l = case literalTruthy l of
       Just _  -> Just False
       Nothing -> Nothing
+constIsNull (ExprArray _ _) = Just False
 constIsNull _ = Nothing
 
 -- | Top-level constant declaration statement.
@@ -1327,14 +1394,17 @@ parseClassMemberInContext ctx = do
 -- Hooked properties are legal in interfaces (PHP 8.4); bare ones are not.
 checkMember :: ClassContext -> ClassMember Span -> Parser ()
 checkMember ctx member = do
+  suppressed <- paramDefaultCheckSuppressed
   case member of
     MemberConst cd
       | any (containsNew . snd) (constItems cd) ->
           forbidden "New expressions are not supported in this context"
-      | any (containsNonStaticClosure . snd) (constItems cd) ->
+      | not suppressed && (any (containsNonStaticClosure . snd) (constItems cd)
+          || any (hasDeferredClosureProblem . snd) (constItems cd)) ->
           forbidden "Closures in constant expressions must be static"
     MemberProperty (PropertyDecl _ _ _ _ items _)
-      | any (maybe False containsNonStaticClosure . snd) items ->
+      | not suppressed && (any (maybe False containsNonStaticClosure . snd) items
+          || any (maybe False hasDeferredClosureProblem . snd) items) ->
           forbidden "Closures in constant expressions must be static"
     _ -> pure ()
   case (ctx, member) of
@@ -1475,7 +1545,7 @@ parseProperty implicitlyAbstract enclosingReadonly attrs = withSpan $ do
       modifierError ("Property cannot have type " <> T.unpack bad)
     _ -> pure ()
   firstVar <- variableName
-  mFirstVal <- optional (symbol "=" *> parseExpr)
+  mFirstVal <- optional (symbol "=" *> withSuppressedParamDefaultCheck parseExpr)
   hasHooks <- (True <$ lookAhead (symbol "{")) <|> pure False
   if hasHooks
     then if enclosingReadonly || propReadonly modif
@@ -1501,7 +1571,7 @@ parseProperty implicitlyAbstract enclosingReadonly attrs = withSpan $ do
   where
     parseItem = do
       var <- variableName
-      mVal <- optional (symbol "=" *> parseExpr)
+      mVal <- optional (symbol "=" *> withSuppressedParamDefaultCheck parseExpr)
       pure (var, mVal)
 
 -- | A braced PHP 8.4 hook list, shared by properties and promoted parameters.

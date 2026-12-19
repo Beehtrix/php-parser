@@ -201,8 +201,9 @@ withSpan p = do
       recordTrivia span' leading
       pure (f span')
 
--- | Parse an expression while deferring nested parameter-default validation
--- to the caller. Used by parameter defaults so a closure in a folded-away
+-- | Parse an initializer expression while deferring nested parameter-default
+-- and member-initializer closure validation to the caller. Used by parameter,
+-- property and class-constant initializers so a closure in a folded-away
 -- constant branch does not register an error before pruning.
 withSuppressedParamDefaultCheck :: Parser a -> Parser a
 withSuppressedParamDefaultCheck p = do
