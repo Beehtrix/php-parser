@@ -1891,6 +1891,10 @@ statementTests = testGroup "Statement & Declaration Specifications"
             , "<?php class C { public $x = static function () { class D { public $y = function () {}; } }; }"
             , "<?php class C { public $x = static function ($y = function () {}) {}; }"
             , "<?php class C { public const X = static function ($y = function () {}) {}; }"
+            , "<?php function f($x = -1 && function () {}) {}"
+            , "<?php function f($x = (1 - 1) || function () {}) {}"
+            , "<?php true && function ($y = function () {}) {};"
+            , "<?php true && function () { class C { public $y = function () {}; } };"
             ]
       forM_ rejected $ \src ->
         case parseProgram "test.php" src of
@@ -1927,6 +1931,12 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php class C { public const X = false && function () { class D { public $y = function () {}; } }; }"
         , "<?php class C { public $x = false && function () { class D { public $y = function () {}; } }; }"
         , "<?php class C { public const X = false && static function ($y = function () {}) {}; }"
+        , "<?php function f($x = (1 - 1) && function () {}) {}"
+        , "<?php function f($x = -1 || function () {}) {}"
+        , "<?php class C { public $x = (1 - 1) && function () {}; }"
+        , "<?php class C { public const X = -1 || function () {}; }"
+        , "<?php false && function ($y = function () {}) {};"
+        , "<?php false && function () { class C { public $y = function () {}; } };"
         ]
       assertParsesOk $
         "<?php function f($x = "

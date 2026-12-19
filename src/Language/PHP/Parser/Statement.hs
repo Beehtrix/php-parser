@@ -61,8 +61,18 @@ import Language.PHP.Parser.Internal
   )
 
 -- | Expression parser with full statements, parameters, and class members in closures and anonymous classes.
+--
+-- Closure diagnostics are deferred while parsing and validated after pruning,
+-- so a runtime short-circuit can discard an operand before its closures are
+-- checked. Callers that already deferred (parameter, property and constant
+-- initializers) validate the whole initializer themselves.
 parseExpr :: Parser (Expr Span)
-parseExpr = peExpr <$> parseGroupedExpr
+parseExpr = do
+  deferred <- paramDefaultCheckSuppressed
+  expr <- withSuppressedParamDefaultCheck (peExpr <$> parseGroupedExpr)
+  when (not deferred && hasDeferredClosureProblem expr) $
+    modifierError "Closures in constant expressions must be static"
+  pure expr
 
 parseGroupedExpr :: Parser ParsedExpr
 parseGroupedExpr = parseGroupedExprWithGrammar Grammar
@@ -1109,13 +1119,130 @@ pruneFoldedConstantBranches = transformExpr prune
 
     boolLit a b = ExprLit a (LitBool a b)
 
--- | PHP's truthiness for a literal expression, or 'Nothing' when the value is
--- not a compile-time literal.
+-- | A scalar value produced by folding a constant expression.
+data ConstScalar
+  = CSInt !Integer
+  | CSFloat !Double
+  | CSString !T.Text
+  | CSBool !Bool
+  | CSNull
+  deriving (Eq, Show)
+
+scalarTruthy :: ConstScalar -> Bool
+scalarTruthy = \case
+  CSInt n -> n /= 0
+  CSFloat d -> d /= 0
+  CSString s -> not (T.null s) && s /= "0"
+  CSBool b -> b
+  CSNull -> False
+
+literalScalar :: Literal a -> Maybe ConstScalar
+literalScalar = \case
+  LitBool _ b -> Just (CSBool b)
+  LitNull _ -> Just CSNull
+  LitInt _ n _ -> Just (CSInt n)
+  LitFloat _ d _ -> Just (CSFloat d)
+  LitString _ s _ -> Just (CSString s)
+  LitHeredoc _ _ content _ _ -> Just (CSString content)
+  LitInterpolated {} -> Nothing
+  LitHeredocInterpolated {} -> Nothing
+
+-- | Fold compile-time scalar operators conservatively. Mixed types and
+-- operations whose PHP result is not obvious are left unfolded.
+constScalar :: Expr a -> Maybe ConstScalar
+constScalar = \case
+  ExprLit _ lit -> literalScalar lit
+  ExprUnary _ OpBoolNot e -> CSBool . not <$> constTruthy e
+  ExprUnary _ op e -> constScalar e >>= unaryScalar op
+  ExprBinary _ op left right -> do
+    l <- constScalar left
+    r <- constScalar right
+    binaryScalar op l r
+  _ -> Nothing
+
+unaryScalar :: UnOp -> ConstScalar -> Maybe ConstScalar
+unaryScalar op v = case (op, v) of
+  (OpUnaryMinus, CSInt n) -> Just (CSInt (negate n))
+  (OpUnaryMinus, CSFloat d) -> Just (CSFloat (negate d))
+  (OpUnaryPlus, CSInt n) -> Just (CSInt n)
+  (OpUnaryPlus, CSFloat d) -> Just (CSFloat d)
+  (OpBoolNot, _) -> Just (CSBool (not (scalarTruthy v)))
+  _ -> Nothing
+
+arithScalar
+  :: (Integer -> Integer -> Integer)
+  -> (Double -> Double -> Double)
+  -> ConstScalar -> ConstScalar -> Maybe ConstScalar
+arithScalar intOp floatOp l r = case (l, r) of
+  (CSInt a, CSInt b) -> Just (CSInt (intOp a b))
+  (CSInt a, CSFloat b) -> Just (CSFloat (floatOp (fromInteger a) b))
+  (CSFloat a, CSInt b) -> Just (CSFloat (floatOp a (fromInteger b)))
+  (CSFloat a, CSFloat b) -> Just (CSFloat (floatOp a b))
+  _ -> Nothing
+
+compareScalar :: ConstScalar -> ConstScalar -> Maybe Ordering
+compareScalar (CSInt a) (CSInt b) = Just (compare a b)
+compareScalar (CSFloat a) (CSFloat b) = Just (compare a b)
+compareScalar (CSInt a) (CSFloat b) = Just (compare (fromInteger a) b)
+compareScalar (CSFloat a) (CSInt b) = Just (compare a (fromInteger b))
+compareScalar _ _ = Nothing
+
+-- | Equality for scalar constants, only where PHP's comparison is unambiguous.
+eqScalar :: ConstScalar -> ConstScalar -> Maybe Bool
+eqScalar l r = case (l, r) of
+  (CSInt a, CSInt b) -> Just (a == b)
+  (CSFloat a, CSFloat b) -> Just (a == b)
+  (CSInt a, CSFloat b) -> Just (fromInteger a == b)
+  (CSFloat a, CSInt b) -> Just (a == fromInteger b)
+  (CSBool a, CSBool b) -> Just (a == b)
+  (CSNull, CSNull) -> Just True
+  (CSString a, CSString b) | a == b -> Just True
+  _ -> Nothing
+
+binaryScalar :: BinOp -> ConstScalar -> ConstScalar -> Maybe ConstScalar
+binaryScalar op l r = case op of
+  OpAdd -> arithScalar (+) (+) l r
+  OpSub -> arithScalar (-) (-) l r
+  OpMul -> arithScalar (*) (*) l r
+  OpDiv -> case (l, r) of
+    (CSInt a, CSInt b) | b /= 0 ->
+      if a `mod` b == 0
+        then Just (CSInt (a `div` b))
+        else Just (CSFloat (fromInteger a / fromInteger b))
+    (CSInt a, CSFloat b) | b /= 0 -> Just (CSFloat (fromInteger a / b))
+    (CSFloat a, CSInt b) | b /= 0 -> Just (CSFloat (a / fromInteger b))
+    (CSFloat a, CSFloat b) | b /= 0 -> Just (CSFloat (a / b))
+    _ -> Nothing
+  OpMod -> case (l, r) of
+    (CSInt a, CSInt b) | b /= 0 -> Just (CSInt (a `rem` b))
+    _ -> Nothing
+  OpConcat -> case (l, r) of
+    (CSString a, CSString b) -> Just (CSString (a <> b))
+    _ -> Nothing
+  OpBoolAnd -> Just (CSBool (scalarTruthy l && scalarTruthy r))
+  OpBoolOr -> Just (CSBool (scalarTruthy l || scalarTruthy r))
+  OpLogicalAnd -> Just (CSBool (scalarTruthy l && scalarTruthy r))
+  OpLogicalOr -> Just (CSBool (scalarTruthy l || scalarTruthy r))
+  OpLogicalXor -> Just (CSBool (scalarTruthy l /= scalarTruthy r))
+  OpIdentical -> Just (CSBool (l == r))
+  OpNotIdentical -> Just (CSBool (l /= r))
+  OpEq -> CSBool <$> eqScalar l r
+  OpNotEq -> (CSBool . not) <$> eqScalar l r
+  OpLt -> (\o -> CSBool (o == LT)) <$> compareScalar l r
+  OpLte -> (\o -> CSBool (o /= GT)) <$> compareScalar l r
+  OpGt -> (\o -> CSBool (o == GT)) <$> compareScalar l r
+  OpGte -> (\o -> CSBool (o /= LT)) <$> compareScalar l r
+  OpSpaceship -> fmap (\o -> CSInt (case o of { LT -> -1; EQ -> 0; GT -> 1 })) (compareScalar l r)
+  _ -> Nothing
+
+-- | PHP's truthiness for a compile-time expression, or 'Nothing' when the
+-- value is not a compile-time constant.
 constTruthy :: Expr a -> Maybe Bool
-constTruthy (ExprLit _ lit) = literalTruthy lit
-constTruthy (ExprUnary _ OpBoolNot e) = not <$> constTruthy e
-constTruthy (ExprArray _ items) = arrayTruthy items
-constTruthy _ = Nothing
+constTruthy expr = case constScalar expr of
+  Just value -> Just (scalarTruthy value)
+  Nothing -> case expr of
+    ExprArray _ items -> arrayTruthy items
+    _ -> Nothing
 
 -- | PHP's array truthiness: an array is truthy when at least one element
 -- survives array unpacking. Unpacking an unknown value leaves the result
@@ -1138,19 +1265,6 @@ arrayTruthy = go False
     constArrayTruthy = \case
       ExprArray _ items -> arrayTruthy items
       _ -> Nothing
-
-literalTruthy :: Literal a -> Maybe Bool
-literalTruthy = \case
-  LitBool _ b      -> Just b
-  LitNull _        -> Just False
-  LitInt _ n _     -> Just (n /= 0)
-  LitFloat _ d _   -> Just (d /= 0)
-  LitString _ s _  -> Just (stringTruthy s)
-  LitHeredoc _ _ content _ _ -> Just (stringTruthy content)
-  LitInterpolated {} -> Nothing
-  LitHeredocInterpolated {} -> Nothing
-  where
-    stringTruthy s = not (T.null s) && s /= "0"
 
 -- | Whether a surviving expression contains a class-like declaration whose
 -- constant initializer still holds a non-static closure. Member checks for
@@ -1219,16 +1333,15 @@ paramDefaultProblem expr
     pruned = pruneFoldedConstantBranches expr
     message = "Closures in constant expressions must be static"
 
--- | Whether a literal expression is @null@; 'Nothing' for non-literals.
+-- | Whether a constant expression is @null@; 'Nothing' when it is not a
+-- compile-time constant.
 constIsNull :: Expr a -> Maybe Bool
-constIsNull (ExprLit _ (LitNull _)) = Just True
-constIsNull (ExprLit _ lit) = constTruthyLit lit
-  where
-    constTruthyLit l = case literalTruthy l of
-      Just _  -> Just False
-      Nothing -> Nothing
-constIsNull (ExprArray _ _) = Just False
-constIsNull _ = Nothing
+constIsNull expr = case constScalar expr of
+  Just CSNull -> Just True
+  Just _ -> Just False
+  Nothing -> case expr of
+    ExprArray _ _ -> Just False
+    _ -> Nothing
 
 -- | Top-level constant declaration statement.
 -- Unlike class member constants, global constants forbid visibility modifiers,
