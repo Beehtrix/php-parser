@@ -1937,6 +1937,11 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php class C { public const X = -1 || function () {}; }"
         , "<?php false && function ($y = function () {}) {};"
         , "<?php false && function () { class C { public $y = function () {}; } };"
+        , "<?php function f($x = [false][0] && function () {}) {}"
+        , "<?php function f($x = [null][0] && function () {}) {}"
+        , "<?php function f($x = \"0\"[0] && function () {}) {}"
+        , "<?php function f($x = ((9223372036854775807 + 1) === (9223372036854775807 + 2)) || function () {}) {}"
+        , "<?php function f($x = ((1e999 - 1e999) > 0) && function () {}) {}"
         ]
       assertParsesOk $
         "<?php function f($x = "

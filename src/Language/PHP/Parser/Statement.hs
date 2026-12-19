@@ -1158,11 +1158,46 @@ constScalar = \case
     l <- constScalar left
     r <- constScalar right
     binaryScalar op l r
+  ExprArrayAccess _ base (Just indexExpr) -> constOffset base indexExpr
   _ -> Nothing
+
+-- | Fold a constant array or string offset (`[false][0]`, `"0"[0]`).
+constOffset :: Expr a -> Expr a -> Maybe ConstScalar
+constOffset base indexExpr = do
+  indexValue <- constScalar indexExpr >>= \case
+    CSInt value -> Just value
+    _ -> Nothing
+  case base of
+    ExprArray _ items -> arrayElementAt indexValue items >>= constScalar
+    _ -> constScalar base >>= stringOffset indexValue
+  where
+    arrayElementAt wanted = go 0
+      where
+        go _ [] = Nothing
+        go index (item : rest) = case item of
+          ArrayItemEmpty _ -> Nothing
+          ArrayItem _ _ _ True _ -> Nothing
+          ArrayItem _ _ value False _
+            | index == wanted -> Just value
+            | otherwise -> go (index + 1) rest
+    stringOffset (CSString text) index
+      | index >= 0 && index < toInteger (T.length text) =
+          Just (CSString (T.singleton (T.index text (fromInteger index))))
+    stringOffset _ _ = Nothing
+
+-- | PHP promotes signed 64-bit integer overflow to a float.
+phpIntMin, phpIntMax :: Integer
+phpIntMin = -9223372036854775808
+phpIntMax = 9223372036854775807
+
+intScalar :: Integer -> ConstScalar
+intScalar value
+  | value >= phpIntMin && value <= phpIntMax = CSInt value
+  | otherwise = CSFloat (fromInteger value)
 
 unaryScalar :: UnOp -> ConstScalar -> Maybe ConstScalar
 unaryScalar op v = case (op, v) of
-  (OpUnaryMinus, CSInt n) -> Just (CSInt (negate n))
+  (OpUnaryMinus, CSInt n) -> Just (intScalar (negate n))
   (OpUnaryMinus, CSFloat d) -> Just (CSFloat (negate d))
   (OpUnaryPlus, CSInt n) -> Just (CSInt n)
   (OpUnaryPlus, CSFloat d) -> Just (CSFloat d)
@@ -1174,18 +1209,34 @@ arithScalar
   -> (Double -> Double -> Double)
   -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 arithScalar intOp floatOp l r = case (l, r) of
-  (CSInt a, CSInt b) -> Just (CSInt (intOp a b))
+  (CSInt a, CSInt b) -> Just (intScalar (intOp a b))
   (CSInt a, CSFloat b) -> Just (CSFloat (floatOp (fromInteger a) b))
   (CSFloat a, CSInt b) -> Just (CSFloat (floatOp a (fromInteger b)))
   (CSFloat a, CSFloat b) -> Just (CSFloat (floatOp a b))
   _ -> Nothing
 
+isNaNValue :: ConstScalar -> Bool
+isNaNValue (CSFloat d) = isNaN d
+isNaNValue _ = False
+
 compareScalar :: ConstScalar -> ConstScalar -> Maybe Ordering
 compareScalar (CSInt a) (CSInt b) = Just (compare a b)
-compareScalar (CSFloat a) (CSFloat b) = Just (compare a b)
-compareScalar (CSInt a) (CSFloat b) = Just (compare (fromInteger a) b)
-compareScalar (CSFloat a) (CSInt b) = Just (compare a (fromInteger b))
+compareScalar (CSFloat a) (CSFloat b)
+  | isNaN a || isNaN b = Nothing
+  | otherwise = Just (compare a b)
+compareScalar (CSInt a) (CSFloat b)
+  | isNaN b = Nothing
+  | otherwise = Just (compare (fromInteger a) b)
+compareScalar (CSFloat a) (CSInt b)
+  | isNaN a = Nothing
+  | otherwise = Just (compare a (fromInteger b))
 compareScalar _ _ = Nothing
+
+relationalScalar
+  :: (Ordering -> Bool) -> ConstScalar -> ConstScalar -> Maybe ConstScalar
+relationalScalar check l r
+  | isNaNValue l || isNaNValue r = Just (CSBool False)
+  | otherwise = CSBool . check <$> compareScalar l r
 
 -- | Equality for scalar constants, only where PHP's comparison is unambiguous.
 eqScalar :: ConstScalar -> ConstScalar -> Maybe Bool
@@ -1228,10 +1279,10 @@ binaryScalar op l r = case op of
   OpNotIdentical -> Just (CSBool (l /= r))
   OpEq -> CSBool <$> eqScalar l r
   OpNotEq -> (CSBool . not) <$> eqScalar l r
-  OpLt -> (\o -> CSBool (o == LT)) <$> compareScalar l r
-  OpLte -> (\o -> CSBool (o /= GT)) <$> compareScalar l r
-  OpGt -> (\o -> CSBool (o == GT)) <$> compareScalar l r
-  OpGte -> (\o -> CSBool (o /= LT)) <$> compareScalar l r
+  OpLt -> relationalScalar (== LT) l r
+  OpLte -> relationalScalar (/= GT) l r
+  OpGt -> relationalScalar (== GT) l r
+  OpGte -> relationalScalar (/= LT) l r
   OpSpaceship -> fmap (\o -> CSInt (case o of { LT -> -1; EQ -> 0; GT -> 1 })) (compareScalar l r)
   _ -> Nothing
 
