@@ -1884,6 +1884,7 @@ statementTests = testGroup "Statement & Declaration Specifications"
             , "<?php function f($x = static function ($y = function () {}) {}) {}"
             , "<?php function f($x = [] || function () {}) {}"
             , "<?php function f($x = [1] && function () {}) {}"
+            , "<?php function f($x = [...[1]] && function () {}) {}"
             , "<?php function f($x = [] ? 1 : function () {}) {}"
             , "<?php function f($x = static function () { class C { public $y = function () {}; } }) {}"
             , "<?php class C { public const X = static function () { class D { public $y = function () {}; } }; }"
@@ -1918,6 +1919,9 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = <<<'TXT'\n0\nTXT\n&& function () {}) {}"
         , "<?php function f($x = [] && function () {}) {}"
         , "<?php function f($x = [1] || function () {}) {}"
+        , "<?php function f($x = [...[]] && function () {}) {}"
+        , "<?php class C { public $x = [...[]] && function () {}; }"
+        , "<?php class C { public const X = [...[]] && function () {}; }"
         , "<?php function f($x = [] ? function () {} : 1) {}"
         , "<?php function f($x = false && function () { class C { public $y = function () {}; } }) {}"
         , "<?php class C { public const X = false && function () { class D { public $y = function () {}; } }; }"
@@ -1930,6 +1934,11 @@ statementTests = testGroup "Statement & Declaration Specifications"
           <> "1"
           <> T.concat (replicate 30 ") {}")
           <> ") {}"
+      assertParsesOk $
+        "<?php function f($x = static function () { "
+          <> T.concat [ "function g" <> T.pack (show i) <> "($y = static function () { " | i <- [1 .. 30] ]
+          <> "return 1;"
+          <> T.concat (replicate 31 "}) {}")
 
   , testCase "Reject untyped readonly properties and constructor promotion (Issue #204)" $ do
       mapM_ assertParsesFail

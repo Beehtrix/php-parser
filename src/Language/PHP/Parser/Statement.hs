@@ -1114,8 +1114,30 @@ pruneFoldedConstantBranches = transformExpr prune
 constTruthy :: Expr a -> Maybe Bool
 constTruthy (ExprLit _ lit) = literalTruthy lit
 constTruthy (ExprUnary _ OpBoolNot e) = not <$> constTruthy e
-constTruthy (ExprArray _ items) = Just (not (null items))
+constTruthy (ExprArray _ items) = arrayTruthy items
 constTruthy _ = Nothing
+
+-- | PHP's array truthiness: an array is truthy when at least one element
+-- survives array unpacking. Unpacking an unknown value leaves the result
+-- unknown instead of assuming a syntactic item produces an element.
+arrayTruthy :: [ArrayItem a] -> Maybe Bool
+arrayTruthy = go False
+  where
+    go seen [] = Just seen
+    go True _ = Just True
+    go False (item : rest) = case itemState item of
+      Just True -> Just True
+      Just False -> go False rest
+      Nothing -> case go False rest of
+        Just True -> Just True
+        _ -> Nothing
+    itemState = \case
+      ArrayItemEmpty _ -> Just False
+      ArrayItem _ _ value True _ -> constArrayTruthy value
+      ArrayItem _ _ _ False _ -> Just True
+    constArrayTruthy = \case
+      ExprArray _ items -> arrayTruthy items
+      _ -> Nothing
 
 literalTruthy :: Literal a -> Maybe Bool
 literalTruthy = \case

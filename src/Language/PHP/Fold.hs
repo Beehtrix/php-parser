@@ -429,23 +429,23 @@ foldStmt q s = q s <> case s of
   StmtReturn _ me -> maybe mempty (foldExprStmts q) me
   StmtThrowStmt _ e -> foldExprStmts q e
   StmtConst _ c ->
-    foldMap (queryAttributeGroupWith (foldExprStmts q) (foldStmt q)) (constAttrs c) <>
+    foldMap (queryAttributeGroupWith (const mempty) (foldStmt q)) (constAttrs c) <>
     foldMap (foldExprStmts q . snd) (constItems c)
   StmtFunction _ fn ->
-    foldMap (queryAttributeGroupWith (foldExprStmts q) (foldStmt q)) (funcAttrs fn) <>
-    foldMap (queryParamWith (foldExprStmts q) (foldStmt q)) (funcParams fn) <>
+    foldMap (queryAttributeGroupWith (const mempty) (foldStmt q)) (funcAttrs fn) <>
+    foldMap (queryParamWith (const mempty) (foldStmt q)) (funcParams fn) <>
     foldMap (foldStmt q) (funcBody fn)
   StmtClass _ cd ->
-    foldMap (queryAttributeGroupWith (foldExprStmts q) (foldStmt q)) (classAttrs cd) <>
+    foldMap (queryAttributeGroupWith (const mempty) (foldStmt q)) (classAttrs cd) <>
     foldMap (foldClassMember q) (classMembers cd)
   StmtInterface _ id' ->
-    foldMap (queryAttributeGroupWith (foldExprStmts q) (foldStmt q)) (ifaceAttrs id') <>
+    foldMap (queryAttributeGroupWith (const mempty) (foldStmt q)) (ifaceAttrs id') <>
     foldMap (foldClassMember q) (ifaceMembers id')
   StmtTrait _ td ->
-    foldMap (queryAttributeGroupWith (foldExprStmts q) (foldStmt q)) (traitAttrs td) <>
+    foldMap (queryAttributeGroupWith (const mempty) (foldStmt q)) (traitAttrs td) <>
     foldMap (foldClassMember q) (traitMembers td)
   StmtEnum _ ed ->
-    foldMap (queryAttributeGroupWith (foldExprStmts q) (foldStmt q)) (enumAttrs ed) <>
+    foldMap (queryAttributeGroupWith (const mempty) (foldStmt q)) (enumAttrs ed) <>
     foldMap (foldClassMember q) (enumMembers ed)
   StmtEcho _ es -> foldMap (foldExprStmts q) es
   StmtGlobal _ es -> foldMap (foldExprStmts q) es
@@ -468,7 +468,7 @@ foldExprStmts q = queryExprWith (const mempty) (foldStmt q)
 
 -- | Fold statements contained in class members.
 foldClassMember :: Monoid m => (Stmt a -> m) -> ClassMember a -> m
-foldClassMember q = queryClassMemberChildren (queryExprWith (foldExprStmts q) (foldStmt q)) (foldStmt q)
+foldClassMember q = queryClassMemberChildren (foldExprStmts q) (foldStmt q)
 
 
 -- | Structural children of an expression, queried via the given recursive
