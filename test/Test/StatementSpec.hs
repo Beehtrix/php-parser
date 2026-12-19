@@ -1874,6 +1874,12 @@ statementTests = testGroup "Statement & Declaration Specifications"
             , "<?php class C { public $x = function () {}; }"
             , "<?php class C { public $x = 1, $y = function () {}; }"
             , "<?php $o = new class { public $x = function () {}; };"
+            , "<?php function f($x = true && function () {}) {}"
+            , "<?php function f($x = false || function () {}) {}"
+            , "<?php function f($x = true ? function () {} : 1) {}"
+            , "<?php function f($x = false ? 1 : function () {}) {}"
+            , "<?php function f($x = null ?? function () {}) {}"
+            , "<?php function f($x = false ?: function () {}) {}"
             ]
       forM_ rejected $ \src ->
         case parseProgram "test.php" src of
@@ -1889,6 +1895,15 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php class C { const A = static function () { return function () {}; }; }"
         , "<?php class C { public function f() { return function () {}; } }"
         , "<?php function f() { $g = function () {}; return $g; }"
+        , "<?php function f($x = false && function () {}) {}"
+        , "<?php class C { public $x = false && function () {}; }"
+        , "<?php class C { public const X = false && function () {}; }"
+        , "<?php function f($x = true || function () {}) {}"
+        , "<?php function f($x = true ? 1 : function () {}) {}"
+        , "<?php function f($x = false ? function () {} : 1) {}"
+        , "<?php function f($x = 1 ?? function () {}) {}"
+        , "<?php function f($x = \"x\" ?? function () {}) {}"
+        , "<?php function f($x = (true && false) && function () {}) {}"
         ]
 
   , testCase "Reject untyped readonly properties and constructor promotion (Issue #204)" $ do

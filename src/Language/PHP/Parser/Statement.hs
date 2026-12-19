@@ -27,7 +27,7 @@ import qualified Language.PHP.Parser.Megaparsec as M
 import qualified Text.Megaparsec.Char as C
 
 import Language.PHP.AST
-import Language.PHP.Fold (queryExpr, queryStmt)
+import Language.PHP.Fold (queryExpr, queryStmt, transformExpr)
 import Language.PHP.Span (Span (..), SourcePos (..), combineSpans)
 import Language.PHP.Parser.Lexer
 import qualified Language.PHP.Parser.ControlFlow as Flow
@@ -1055,6 +1055,79 @@ containsNonStaticClosure = maybe False getAny . queryExpr (\case
   ExprClosure _ _ _ isStatic _ _ _ _ -> Just (Any (not isStatic))
   ExprArrowFunction {}               -> Just (Any False)
   _                                  -> Nothing)
+  . pruneFoldedConstantBranches
+
+-- | Remove branches that PHP evaluates away while validating a constant
+-- expression. PHP folds literal operands of short-circuit operators,
+-- ternaries and null-coalescing before it rejects non-static closures in the
+-- surviving expression, so @false && function () {}@ is valid PHP.
+pruneFoldedConstantBranches :: Expr a -> Expr a
+pruneFoldedConstantBranches = transformExpr prune
+  where
+    prune expr = case expr of
+      ExprBinary a op left right
+        | op == OpBoolAnd || op == OpLogicalAnd ->
+            case constTruthy left of
+              Just False -> boolLit a False
+              Just True  -> foldBoolRight a op left right
+              Nothing    -> expr
+        | op == OpBoolOr || op == OpLogicalOr ->
+            case constTruthy left of
+              Just True  -> boolLit a True
+              Just False -> foldBoolRight a op left right
+              Nothing    -> expr
+      ExprTernary _ cond Nothing falseBranch ->
+        case constTruthy cond of
+          Just True  -> cond
+          Just False -> falseBranch
+          Nothing    -> expr
+      ExprTernary _ cond (Just trueBranch) falseBranch ->
+        case constTruthy cond of
+          Just True  -> trueBranch
+          Just False -> falseBranch
+          Nothing    -> expr
+      ExprNullCoalesce _ left right ->
+        case constIsNull left of
+          Just True  -> right
+          Just False -> left
+          Nothing    -> expr
+      _ -> expr
+
+    foldBoolRight a op left right = case constTruthy right of
+      Just b -> boolLit a b
+      Nothing -> ExprBinary a op left right
+
+    boolLit a b = ExprLit a (LitBool a b)
+
+-- | PHP's truthiness for a literal expression, or 'Nothing' when the value is
+-- not a compile-time literal.
+constTruthy :: Expr a -> Maybe Bool
+constTruthy (ExprLit _ lit) = literalTruthy lit
+constTruthy (ExprUnary _ OpBoolNot e) = not <$> constTruthy e
+constTruthy _ = Nothing
+
+literalTruthy :: Literal a -> Maybe Bool
+literalTruthy = \case
+  LitBool _ b      -> Just b
+  LitNull _        -> Just False
+  LitInt _ n _     -> Just (n /= 0)
+  LitFloat _ d _   -> Just (d /= 0)
+  LitString _ s _  -> Just (stringTruthy s)
+  LitHeredoc _ s _ _ _ -> Just (stringTruthy s)
+  LitInterpolated {} -> Nothing
+  LitHeredocInterpolated {} -> Nothing
+  where
+    stringTruthy s = not (T.null s) && s /= "0"
+
+-- | Whether a literal expression is @null@; 'Nothing' for non-literals.
+constIsNull :: Expr a -> Maybe Bool
+constIsNull (ExprLit _ (LitNull _)) = Just True
+constIsNull (ExprLit _ lit) = constTruthyLit lit
+  where
+    constTruthyLit l = case literalTruthy l of
+      Just _  -> Just False
+      Nothing -> Nothing
+constIsNull _ = Nothing
 
 -- | Top-level constant declaration statement.
 -- Unlike class member constants, global constants forbid visibility modifiers,
