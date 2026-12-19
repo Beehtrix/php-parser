@@ -27,7 +27,7 @@ import qualified Language.PHP.Parser.Megaparsec as M
 import qualified Text.Megaparsec.Char as C
 
 import Language.PHP.AST
-import Language.PHP.Fold (queryExpr, queryStmt, transformExpr)
+import Language.PHP.Fold (queryExpr, queryStmt, transformExpr, allParamsExpr)
 import Language.PHP.Span (Span (..), SourcePos (..), combineSpans)
 import Language.PHP.Parser.Lexer
 import qualified Language.PHP.Parser.ControlFlow as Flow
@@ -1113,11 +1113,23 @@ literalTruthy = \case
   LitInt _ n _     -> Just (n /= 0)
   LitFloat _ d _   -> Just (d /= 0)
   LitString _ s _  -> Just (stringTruthy s)
-  LitHeredoc _ s _ _ _ -> Just (stringTruthy s)
+  LitHeredoc _ _ content _ _ -> Just (stringTruthy content)
   LitInterpolated {} -> Nothing
   LitHeredocInterpolated {} -> Nothing
   where
     stringTruthy s = not (T.null s) && s /= "0"
+
+-- | Diagnose a non-static closure in a parameter default. Folded constant
+-- branches are pruned first; nested defaults are checked only in closures that
+-- survive that pruning.
+paramDefaultProblem :: Expr a -> Maybe String
+paramDefaultProblem expr
+  | containsNonStaticClosure expr = Just "Closures in constant expressions must be static"
+  | otherwise = foldr (\candidate result -> candidate <|> result) Nothing
+      [ paramDefaultProblem defaultValue
+      | param <- allParamsExpr (pruneFoldedConstantBranches expr)
+      , Just defaultValue <- [paramDefault param]
+      ]
 
 -- | Whether a literal expression is @null@; 'Nothing' for non-literals.
 constIsNull :: Expr a -> Maybe Bool
@@ -1200,9 +1212,14 @@ parseParamInContext pCtx = withSpan $ do
   var <- variableName
   when (isThisVarName var) $
     modifierError "Cannot use $this as parameter"
-  mDef <- optional (symbol "=" *> Flow.deferParentCheck parseExpr)
-  when (maybe False containsNonStaticClosure mDef) $
-    modifierError "Closures in constant expressions must be static"
+  suppressedDefault <- paramDefaultCheckSuppressed
+  mDef <- optional (symbol "=" *> Flow.deferParentCheck (do
+    defaultValue <- withSuppressedParamDefaultCheck parseExpr
+    when (not suppressedDefault) $
+      case paramDefaultProblem defaultValue of
+        Just problem -> modifierError problem
+        Nothing -> pure ()
+    pure defaultValue))
   hasHooks <- (True <$ lookAhead (symbol "{")) <|> pure False
   hooks <- if hasHooks
     then do

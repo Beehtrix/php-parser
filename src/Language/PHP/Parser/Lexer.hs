@@ -18,6 +18,8 @@ module Language.PHP.Parser.Lexer
   , inDeclarePrologue
   , spanned
   , withSpan
+  , withSuppressedParamDefaultCheck
+  , paramDefaultCheckSuppressed
   , toSourcePos
   -- * Whitespace, Comments, Trivia
   , sc
@@ -198,6 +200,22 @@ withSpan p = do
       let span' = mkSpan start end
       recordTrivia span' leading
       pure (f span')
+
+-- | Parse an expression while deferring nested parameter-default validation
+-- to the caller. Used by parameter defaults so a closure in a folded-away
+-- constant branch does not register an error before pruning.
+withSuppressedParamDefaultCheck :: Parser a -> Parser a
+withSuppressedParamDefaultCheck p = do
+  st <- get
+  let previous = Session.suppressParamDefaultCheck st
+  put (Session.setSuppressParamDefaultCheck True st)
+  result <- M.observing p
+  modify' (Session.setSuppressParamDefaultCheck previous)
+  either M.parseError pure result
+
+-- | Whether nested parameter-default validation is currently suppressed.
+paramDefaultCheckSuppressed :: Parser Bool
+paramDefaultCheckSuppressed = Session.suppressParamDefaultCheck <$> get
 
 -- | Take all accumulated trivia and reset the trivia buffer.
 takeTrivia :: Parser [Trivia]

@@ -28,6 +28,8 @@ module Language.PHP.Parser.State
   , ParentStatus (..)
   , flowScope
   , setFlowScope
+  , suppressParamDefaultCheck
+  , setSuppressParamDefaultCheck
   ) where
 
 import qualified Data.Map.Strict as Map
@@ -43,6 +45,7 @@ data LexerState = LexerState
   , scriptHistory :: !ScriptHistory
   , closeTagUse :: !CloseTagUse
   , flowScope :: !(Maybe FlowScope)
+  , suppressParamDefaultCheck :: !Bool
   } deriving (Eq, Show)
 
 data FlowScope = FlowScope
@@ -63,6 +66,9 @@ data GotoSite = GotoSite !(Ident Span) ![Int]
 
 setFlowScope :: Maybe FlowScope -> LexerState -> LexerState
 setFlowScope scope st = st { flowScope = scope }
+
+setSuppressParamDefaultCheck :: Bool -> LexerState -> LexerState
+setSuppressParamDefaultCheck suppressed st = st { suppressParamDefaultCheck = suppressed }
 
 data TokenBoundary = NoTokenBoundary | TokenBoundary !SourcePos !SourcePos
   deriving (Eq, Show)
@@ -112,7 +118,7 @@ data StatementEntry = StatementEntry !StatementSite !ScriptProgress
 initialLexerState :: LexerState
 initialLexerState = LexerState NoTokenBoundary (TriviaState [] Map.empty)
   BetweenStatements (ScriptHistory ScriptUntouched InDeclarePrologue FirstNamespaceAllowed Nothing)
-  StandaloneCloseTag Nothing
+  StandaloneCloseTag Nothing False
 
 beginStatement :: LexerState -> (StatementEntry, LexerState)
 beginStatement st =

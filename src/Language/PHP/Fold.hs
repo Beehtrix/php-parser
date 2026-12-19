@@ -12,6 +12,8 @@ module Language.PHP.Fold
   , queryExpr
   , queryStmt
   , allExprs
+  , allParamsExpr
+  , allParamsStmt
   , allVariables
     -- * Transformations (Bottom-up and Top-down)
   , transformExpr
@@ -711,6 +713,34 @@ queryStmt q = stmtChildren (queryExprShortCircuit q (queryStmt q)) (queryStmt q)
 -- | Collect all expressions within an expression.
 allExprs :: Expr a -> [Expr a]
 allExprs expr = appEndo (queryExprUnconditional (Endo . (:)) expr) []
+
+-- | Collect every parameter declaration in an expression tree, including
+-- closure and arrow-function parameters and anonymous-class method parameters.
+allParamsExpr :: Expr a -> [Param a]
+allParamsExpr expr = here expr ++ exprChildren allParamsExpr allParamsStmt expr
+  where
+    here = \case
+      ExprClosure _ _ _ _ params _ _ _ -> params
+      ExprArrowFunction _ _ _ _ params _ _ -> params
+      ExprNewAnonClass _ _ _ _ _ _ members -> concatMap memberParams members
+      _ -> []
+
+-- | Collect every parameter declaration in a statement tree.
+allParamsStmt :: Stmt a -> [Param a]
+allParamsStmt stmt = here stmt ++ stmtChildren allParamsExpr allParamsStmt stmt
+  where
+    here = \case
+      StmtFunction _ fn -> funcParams fn
+      StmtClass _ cd -> concatMap memberParams (classMembers cd)
+      StmtInterface _ iface -> concatMap memberParams (ifaceMembers iface)
+      StmtTrait _ tr -> concatMap memberParams (traitMembers tr)
+      StmtEnum _ en -> concatMap memberParams (enumMembers en)
+      _ -> []
+
+memberParams :: ClassMember a -> [Param a]
+memberParams = \case
+  MemberMethod method -> methodParams method
+  _ -> []
 
 -- | Collect all variable names within an expression.
 allVariables :: Expr a -> [Text]

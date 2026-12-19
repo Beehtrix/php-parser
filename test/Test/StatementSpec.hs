@@ -1880,6 +1880,8 @@ statementTests = testGroup "Statement & Declaration Specifications"
             , "<?php function f($x = false ? 1 : function () {}) {}"
             , "<?php function f($x = null ?? function () {}) {}"
             , "<?php function f($x = false ?: function () {}) {}"
+            , "<?php function f($x = true && function ($y = function () {}) {}) {}"
+            , "<?php function f($x = static function ($y = function () {}) {}) {}"
             ]
       forM_ rejected $ \src ->
         case parseProgram "test.php" src of
@@ -1904,6 +1906,8 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = 1 ?? function () {}) {}"
         , "<?php function f($x = \"x\" ?? function () {}) {}"
         , "<?php function f($x = (true && false) && function () {}) {}"
+        , "<?php function f($x = false && function ($y = function () {}) {}) {}"
+        , "<?php function f($x = <<<'TXT'\n0\nTXT\n&& function () {}) {}"
         ]
 
   , testCase "Reject untyped readonly properties and constructor promotion (Issue #204)" $ do
