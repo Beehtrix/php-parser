@@ -1896,6 +1896,7 @@ statementTests = testGroup "Statement & Declaration Specifications"
             , "<?php true && function ($y = function () {}) {};"
             , "<?php true && function () { class C { public $y = function () {}; } };"
             , "<?php function f($x = (\"0\" == \"0.0\") && function () {}) {}"
+            , "<?php function f($x = (\"1e999\" != \"2e999\") && function () {}) {}"
             ]
       forM_ rejected $ \src ->
         case parseProgram "test.php" src of
@@ -1964,6 +1965,9 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = (true == 1) || function () {}) {}"
         , "<?php function f($x = (false == null) || function () {}) {}"
         , "<?php function f($x = (__FILE__ === __DIR__) && function () {}) {}"
+        , "<?php function f($x = (\"0.07e1\" == \"0.7\") || function () {}) {}"
+        , "<?php function f($x = (\"1e999\" == \"2e999\") && function () {}) {}"
+        , "<?php function f($x = (\"\\u{D800}\" === \"\\u{FFFD}\") && function () {}) {}"
         ]
       assertParsesOk "<?php function f(\n  $x = (\n    __LINE__\n  ) === 2 && function () {}\n) {}"
       assertParsesOk $

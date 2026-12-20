@@ -27,6 +27,7 @@ import Data.Monoid (Any (..))
 import qualified Data.Set as S
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Text.Read (readMaybe)
 import qualified Language.PHP.Parser.Megaparsec as M
 import qualified Text.Megaparsec.Char as C
 
@@ -1224,7 +1225,7 @@ decodeStringEscapes quote = BS.concat . go
       "$" -> BS.singleton 36
       _ | Just quoteChar <- quote, body == T.singleton quoteChar ->
             BS.singleton (fromIntegral (fromEnum quoteChar))
-        | Just value <- bracedUnicodeValue body -> TE.encodeUtf8 (T.singleton (toEnum value))
+        | Just value <- bracedUnicodeValue body -> encodeCodePointUtf8 value
         | not (T.null body) && T.all isOctalDigit body ->
             BS.singleton (fromIntegral (numericEscape 8 body `mod` 256))
         | T.length body >= 2 && T.head body == 'x' && T.all isHexDigit (T.tail body) ->
@@ -1248,6 +1249,29 @@ decodeStringEscapes quote = BS.concat . go
       T.foldl' (\acc digit -> acc * base + digitToInt digit) 0 digits
 
     isOctalDigit c = c >= '0' && c <= '7'
+
+-- | Encode a Unicode code point as UTF-8 bytes, including the surrogate range
+-- that PHP permits inside @\\u{...}@ escapes.
+encodeCodePointUtf8 :: Int -> BS.ByteString
+encodeCodePointUtf8 value
+  | value < 0 = BS.empty
+  | value <= 0x7F = BS.singleton (fromIntegral value)
+  | value <= 0x7FF = BS.pack
+      [ fromIntegral (0xC0 + value `div` 0x40)
+      , fromIntegral (0x80 + value `mod` 0x40)
+      ]
+  | value <= 0xFFFF = BS.pack
+      [ fromIntegral (0xE0 + value `div` 0x1000)
+      , fromIntegral (0x80 + (value `div` 0x40) `mod` 0x40)
+      , fromIntegral (0x80 + value `mod` 0x40)
+      ]
+  | value <= 0x10FFFF = BS.pack
+      [ fromIntegral (0xF0 + value `div` 0x40000)
+      , fromIntegral (0x80 + (value `div` 0x1000) `mod` 0x40)
+      , fromIntegral (0x80 + (value `div` 0x40) `mod` 0x40)
+      , fromIntegral (0x80 + value `mod` 0x40)
+      ]
+  | otherwise = BS.empty
 
 -- | Fold compile-time scalar operators conservatively. Mixed types and
 -- operations whose PHP result is not obvious are left unfolded.
@@ -1385,11 +1409,20 @@ compareScalar (CSInt a) (CSFloat b)
 compareScalar (CSFloat a) (CSInt b)
   | isNaN a = Nothing
   | otherwise = Just (compare a (fromInteger b))
-compareScalar (CSString a) (CSString b) =
-  case (numericStringValue a, numericStringValue b) of
-    (Just x, Just y) -> compareNumericValues x y
-    _ -> Just (compare a b)
+compareScalar (CSString a) (CSString b) = compareNumericStrings a b
 compareScalar _ _ = Nothing
+
+-- | Compare two PHP strings using numeric comparison when both parse as
+-- numbers, but fall back to byte comparison when unequal numeric strings
+-- overflow to the same infinity, as PHP does.
+compareNumericStrings :: BS.ByteString -> BS.ByteString -> Maybe Ordering
+compareNumericStrings a b =
+  case (numericStringValue a, numericStringValue b) of
+    (Just x, Just y)
+      | x == y, NumericFloat value <- x, isInfinite value, a /= b ->
+          Just (compare a b)
+      | otherwise -> compareNumericValues x y
+    _ -> Just (compare a b)
 
 relationalScalar
   :: (Ordering -> Bool) -> ConstScalar -> ConstScalar -> Maybe ConstScalar
@@ -1446,10 +1479,30 @@ numericStringValue bytes = do
                  then Just (NumericInt signed)
                  else Just (NumericFloat (fromInteger signed))
           else
-            let integerValue = digitsToDouble integerDigits
-                fractionValue = digitsToDouble fractionDigits / (10 ** fromIntegral (length fractionDigits))
-                scale = 10 ** exponentValue
-            in Just (NumericFloat (fromIntegral sign * (integerValue + fractionValue) * scale))
+            let mantissaDigits = integerDigits ++ fractionDigits
+                significant = dropWhile (== '0') mantissaDigits
+            in if null significant
+                 then Just (NumericFloat 0)
+                 else
+                   let leadingZeros = length mantissaDigits - length significant
+                       magnitude = exponentValue + toInteger (length integerDigits - leadingZeros) - 1
+                   in if magnitude > 309
+                        then Just (NumericFloat (if sign < 0 then -1 / 0 else 1 / 0))
+                        else if magnitude < -325
+                          then Just (NumericFloat 0)
+                          else if length mantissaDigits > 2000
+                            then
+                              let integerValue = digitsToDouble integerDigits
+                                  fractionValue = digitsToDouble fractionDigits / (10 ** fromIntegral (length fractionDigits))
+                                  scale = 10 ** fromIntegral (exponentValue :: Integer) :: Double
+                              in Just (NumericFloat (fromIntegral sign * (integerValue + fractionValue) * scale))
+                            else
+                              let normalized =
+                                    (if sign < 0 then "-" else "")
+                                      <> (if null integerDigits then "0" else integerDigits)
+                                      <> (if null fractionDigits then "" else "." <> fractionDigits)
+                                      <> (if hasExponent then "e" ++ show (exponentValue :: Integer) else "")
+                              in NumericFloat <$> (readMaybe normalized :: Maybe Double)
   where
     stripPhpWhitespace = reverse . dropWhile isPhpWhitespace . reverse . dropWhile isPhpWhitespace
     isPhpWhitespace c = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
@@ -1499,9 +1552,7 @@ eqScalar l r = case (l, r) of
   (a, CSBool b) -> Just (scalarTruthy a == b)
   (CSString a, CSString b)
     | a == b -> Just True
-    | otherwise -> case (numericStringValue a, numericStringValue b) of
-        (Just x, Just y) -> fmap (== EQ) (compareNumericValues x y)
-        _ -> Just False
+    | otherwise -> fmap (== EQ) (compareNumericStrings a b)
   (CSUnknownPath _, CSString b) -> unknownAbsolutePathEqualsString b
   (CSString b, CSUnknownPath _) -> unknownAbsolutePathEqualsString b
   (CSUnknownPath _, CSNull) -> Just False
