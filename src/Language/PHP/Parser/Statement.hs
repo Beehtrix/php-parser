@@ -1123,6 +1123,11 @@ pruneFoldedConstantBranches = transformExpr prune
 
     boolLit a b = ExprLit a (LitBool a b)
 
+data UnknownPath
+  = UnknownFilePath
+  | UnknownDirectoryPath
+  deriving (Eq, Show)
+
 -- | A scalar value produced by folding a constant expression.
 data ConstScalar
   = CSInt !Integer
@@ -1130,7 +1135,7 @@ data ConstScalar
   | CSString !BS.ByteString
   | CSBool !Bool
   | CSNull
-  | CSUnknownAbsolutePath
+  | CSUnknownPath !UnknownPath
   deriving (Eq, Show)
 
 data ArrayKey
@@ -1145,7 +1150,7 @@ scalarTruthy = \case
   CSString s -> not (BS.null s) && s /= BS.singleton 48
   CSBool b -> b
   CSNull -> False
-  CSUnknownAbsolutePath -> True
+  CSUnknownPath _ -> True
 
 literalScalar :: Literal a -> Maybe ConstScalar
 literalScalar = \case
@@ -1159,30 +1164,30 @@ literalScalar = \case
   LitHeredocInterpolated {} -> Nothing
 
 -- | Convert a PHP string literal to the bytes PHP uses for folding.
-literalStringBytes :: Text -> Text -> BS.ByteString
+literalStringBytes :: T.Text -> T.Text -> BS.ByteString
 literalStringBytes decoded raw =
   case T.uncons (stripBinaryPrefix raw) of
     Just ('\'', _) -> TE.encodeUtf8 decoded
     Just ('"', quoteContent) -> decodeStringEscapes (Just '"') (T.init quoteContent)
     _ -> TE.encodeUtf8 decoded
 
-heredocBytes :: Text -> Bool -> Text -> BS.ByteString
+heredocBytes :: T.Text -> Bool -> T.Text -> BS.ByteString
 heredocBytes decoded isNowdoc rawBody
   | isNowdoc = TE.encodeUtf8 (stripTrailingCarriageReturn decoded)
   | otherwise = decodeStringEscapes Nothing (stripTrailingCarriageReturn rawBody)
 
-stripTrailingCarriageReturn :: Text -> Text
+stripTrailingCarriageReturn :: T.Text -> T.Text
 stripTrailingCarriageReturn text
   | T.isSuffixOf "\r" text = T.init text
   | otherwise = text
 
-stripBinaryPrefix :: Text -> Text
+stripBinaryPrefix :: T.Text -> T.Text
 stripBinaryPrefix text = case T.uncons text of
   Just (c, rest) | c == 'b' || c == 'B' -> rest
   _ -> text
 
 -- | Decode PHP escape sequences to bytes rather than Unicode characters.
-decodeStringEscapes :: Maybe Char -> Text -> BS.ByteString
+decodeStringEscapes :: Maybe Char -> T.Text -> BS.ByteString
 decodeStringEscapes quote = BS.concat . go
   where
     go input = case T.uncons input of
@@ -1266,15 +1271,15 @@ magicConstantScalar (QualifiedName sp NameUnqualified [name]) =
     "__file__" ->
       if isAbsolutePath path
         then Just (CSString (TE.encodeUtf8 (T.pack path)))
-        else Just CSUnknownAbsolutePath
+        else Just (CSUnknownPath UnknownFilePath)
     "__dir__" ->
       if isAbsolutePath path
         then Just (CSString (TE.encodeUtf8 (T.pack (directoryOf path))))
-        else Just CSUnknownAbsolutePath
+        else Just (CSUnknownPath UnknownDirectoryPath)
     _ -> Nothing
   where
     path = posFile (spanStart sp)
-magicConstantScalar _ _ = Nothing
+magicConstantScalar _ = Nothing
 
 isAbsolutePath :: FilePath -> Bool
 isAbsolutePath path = case path of
@@ -1298,7 +1303,7 @@ constOffset base indexExpr = do
       key <- arrayKeyFromScalar indexValue
       arrayElementAt key items >>= constScalar
     _ -> case indexValue of
-      CSInt value -> constScalar base >>= stringOffset value
+      CSInt value -> constScalar base >>= \baseScalar -> stringOffset baseScalar value
       _ -> Nothing
   where
     arrayElementAt wanted items = do
@@ -1380,6 +1385,10 @@ compareScalar (CSInt a) (CSFloat b)
 compareScalar (CSFloat a) (CSInt b)
   | isNaN a = Nothing
   | otherwise = Just (compare a (fromInteger b))
+compareScalar (CSString a) (CSString b) =
+  case (numericStringValue a, numericStringValue b) of
+    (Just x, Just y) -> compareNumericValues x y
+    _ -> Just (compare a b)
 compareScalar _ _ = Nothing
 
 relationalScalar
@@ -1389,9 +1398,9 @@ relationalScalar check l r
       Just (CSBool (check (compare lString BS.empty)))
   | CSNull <- l, CSString rString <- r =
       Just (CSBool (check (compare BS.empty rString)))
-  | CSUnknownAbsolutePath <- l, CSNull <- r =
+  | CSUnknownPath _ <- l, CSNull <- r =
       Just (CSBool (check GT))
-  | CSNull <- l, CSUnknownAbsolutePath <- r =
+  | CSNull <- l, CSUnknownPath _ <- r =
       Just (CSBool (check LT))
   | isBoolOrNull l || isBoolOrNull r =
       Just (CSBool (check (compare (scalarTruthy l) (scalarTruthy r))))
@@ -1408,44 +1417,69 @@ unknownAbsolutePathEqualsString bytes
   | isAbsolutePath (BSC.unpack bytes) = Nothing
   | otherwise = Just False
 
-numericStringValue :: BS.ByteString -> Maybe Double
+data NumericValue
+  = NumericInt !Integer
+  | NumericFloat !Double
+  deriving (Eq, Show)
+
+numericStringValue :: BS.ByteString -> Maybe NumericValue
 numericStringValue bytes = do
   let input = stripPhpWhitespace (BSC.unpack bytes)
       (sign, afterSign) = case input of
-        ('-':rest) -> (-1, rest)
+        ('-':rest) -> ((-1) :: Integer, rest)
         ('+':rest) -> (1, rest)
         _ -> (1, input)
       (integerDigits, afterInteger) = span isAsciiDigit afterSign
-      (fractionDigits, afterFraction) = case afterInteger of
-        ('.':rest) -> span isAsciiDigit rest
-        _ -> ("", afterInteger)
+      (hasFraction, fractionDigits, afterFraction) = case afterInteger of
+        ('.':rest) -> let (digits, remaining) = span isAsciiDigit rest in (True, digits, remaining)
+        _ -> (False, "", afterInteger)
   if null integerDigits && null fractionDigits
     then Nothing
     else do
-      let (exponentValue, remaining) = parseExponent afterFraction
+      let (hasExponent, exponentValue, remaining) = parseExponent afterFraction
       if not (null remaining)
         then Nothing
-        else
-          let integerValue = digitsToDouble integerDigits
-              fractionValue = digitsToDouble fractionDigits / (10 ** fromIntegral (length fractionDigits))
-              scale = 10 ** exponentValue
-          in Just (sign * (integerValue + fractionValue) * scale)
+        else if not hasFraction && not hasExponent
+          then
+            let signed = sign * digitsToInteger integerDigits
+            in if signed >= phpIntMin && signed <= phpIntMax
+                 then Just (NumericInt signed)
+                 else Just (NumericFloat (fromInteger signed))
+          else
+            let integerValue = digitsToDouble integerDigits
+                fractionValue = digitsToDouble fractionDigits / (10 ** fromIntegral (length fractionDigits))
+                scale = 10 ** exponentValue
+            in Just (NumericFloat (fromIntegral sign * (integerValue + fractionValue) * scale))
   where
     stripPhpWhitespace = reverse . dropWhile isPhpWhitespace . reverse . dropWhile isPhpWhitespace
     isPhpWhitespace c = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
     isAsciiDigit c = c >= '0' && c <= '9'
+    digitsToDouble :: String -> Double
     digitsToDouble = foldl (\acc digit -> acc * 10 + fromIntegral (fromEnum digit - fromEnum '0')) 0
+    digitsToInteger :: String -> Integer
+    digitsToInteger = foldl (\acc digit -> acc * 10 + toInteger (fromEnum digit - fromEnum '0')) 0
     parseExponent remaining = case remaining of
       (marker:rest) | marker == 'e' || marker == 'E' ->
         let (exponentSign, digitsInput) = case rest of
-              ('-':more) -> (-1, more)
+              ('-':more) -> ((-1) :: Integer, more)
               ('+':more) -> (1, more)
               _ -> (1, rest)
             (digits, afterDigits) = span isAsciiDigit digitsInput
         in if null digits
-             then (0, remaining)
-             else (fromIntegral exponentSign * digitsToDouble digits, afterDigits)
-      _ -> (0, remaining)
+             then (False, 0, remaining)
+             else (True, fromIntegral (exponentSign * digitsToInteger digits), afterDigits)
+      _ -> (False, 0, remaining)
+
+compareNumericValues :: NumericValue -> NumericValue -> Maybe Ordering
+compareNumericValues (NumericInt a) (NumericInt b) = Just (compare a b)
+compareNumericValues (NumericInt a) (NumericFloat b) = compareFiniteFloats (fromInteger a) b
+compareNumericValues (NumericFloat a) (NumericInt b) = compareFiniteFloats a (fromInteger b)
+compareNumericValues (NumericFloat a) (NumericFloat b) = compareFiniteFloats a b
+
+compareFiniteFloats :: Double -> Double -> Maybe Ordering
+compareFiniteFloats x y
+  | isNaN x || isNaN y = Nothing
+  | otherwise = Just (compare x y)
 
 -- | Equality for scalar constants, only where PHP's comparison is unambiguous.
 eqScalar :: ConstScalar -> ConstScalar -> Maybe Bool
@@ -1454,25 +1488,31 @@ eqScalar l r = case (l, r) of
   (CSFloat a, CSFloat b) -> Just (a == b)
   (CSInt a, CSFloat b) -> Just (fromInteger a == b)
   (CSFloat a, CSInt b) -> Just (a == fromInteger b)
-  (CSBool a, CSBool b) -> Just (a == b)
   (CSNull, CSNull) -> Just True
+  (CSNull, CSInt b) -> Just (b == 0)
+  (CSInt a, CSNull) -> Just (a == 0)
+  (CSNull, CSFloat b) -> Just (b == 0)
+  (CSFloat a, CSNull) -> Just (a == 0)
+  (CSNull, CSString b) -> Just (BS.null b)
+  (CSString a, CSNull) -> Just (BS.null a)
+  (CSBool a, b) -> Just (a == scalarTruthy b)
+  (a, CSBool b) -> Just (scalarTruthy a == b)
   (CSString a, CSString b)
     | a == b -> Just True
     | otherwise -> case (numericStringValue a, numericStringValue b) of
-        (Just x, Just y) -> Just (x == y)
+        (Just x, Just y) -> fmap (== EQ) (compareNumericValues x y)
         _ -> Just False
-  (CSUnknownAbsolutePath, CSString b) -> unknownAbsolutePathEqualsString b
-  (CSString b, CSUnknownAbsolutePath) -> unknownAbsolutePathEqualsString b
-  (CSUnknownAbsolutePath, CSNull) -> Just False
-  (CSNull, CSUnknownAbsolutePath) -> Just False
-  (CSUnknownAbsolutePath, CSBool b) -> Just b
-  (CSBool b, CSUnknownAbsolutePath) -> Just b
+  (CSUnknownPath _, CSString b) -> unknownAbsolutePathEqualsString b
+  (CSString b, CSUnknownPath _) -> unknownAbsolutePathEqualsString b
+  (CSUnknownPath _, CSNull) -> Just False
+  (CSNull, CSUnknownPath _) -> Just False
+  (CSUnknownPath a, CSUnknownPath b) -> Just (a == b)
   _ -> Nothing
 
 identicalScalar :: ConstScalar -> ConstScalar -> Maybe Bool
-identicalScalar CSUnknownAbsolutePath CSUnknownAbsolutePath = Just True
-identicalScalar CSUnknownAbsolutePath (CSString b) = unknownAbsolutePathEqualsString b
-identicalScalar (CSString b) CSUnknownAbsolutePath = unknownAbsolutePathEqualsString b
+identicalScalar (CSUnknownPath a) (CSUnknownPath b) = Just (a == b)
+identicalScalar (CSUnknownPath _) (CSString b) = unknownAbsolutePathEqualsString b
+identicalScalar (CSString b) (CSUnknownPath _) = unknownAbsolutePathEqualsString b
 identicalScalar l r = Just (l == r)
 
 binaryScalar :: BinOp -> ConstScalar -> ConstScalar -> Maybe ConstScalar
@@ -1573,10 +1613,10 @@ hasDeferredMemberClosure expr =
     stmtListHasClosure stmts =
       any (\stmt -> getAny (foldStmt (\s -> Any (stmtHasClosure s)) stmt)) stmts
     stmtHasClosure = \case
-      StmtClass cd -> classMembersHaveClosure (classMembers cd)
-      StmtInterface id' -> classMembersHaveClosure (ifaceMembers id')
-      StmtTrait td -> classMembersHaveClosure (traitMembers td)
-      StmtEnum ed -> classMembersHaveClosure (enumMembers ed)
+      StmtClass _ cd -> classMembersHaveClosure (classMembers cd)
+      StmtInterface _ id' -> classMembersHaveClosure (ifaceMembers id')
+      StmtTrait _ td -> classMembersHaveClosure (traitMembers td)
+      StmtEnum _ ed -> classMembersHaveClosure (enumMembers ed)
       _ -> False
     classMembersHaveClosure = any memberHasClosure
     memberHasClosure = \case

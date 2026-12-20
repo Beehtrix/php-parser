@@ -1959,6 +1959,11 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = (\"a\" == \"b\") && function () {}) {}"
         , "<?php function f($x = <<<'TXT'\r\n0\r\nTXT\r\n&& function () {}) {}"
         , "<?php function f($x = (__FILE__ === \"test.php\") && function () {}) {}"
+        , "<?php function f($x = (\"a\" < \"b\") || function () {}) {}"
+        , "<?php function f($x = (\"9007199254740992\" == \"9007199254740993\") && function () {}) {}"
+        , "<?php function f($x = (true == 1) || function () {}) {}"
+        , "<?php function f($x = (false == null) || function () {}) {}"
+        , "<?php function f($x = (__FILE__ === __DIR__) && function () {}) {}"
         ]
       assertParsesOk "<?php function f(\n  $x = (\n    __LINE__\n  ) === 2 && function () {}\n) {}"
       assertParsesOk $
