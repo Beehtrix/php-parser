@@ -8,6 +8,7 @@ module Language.PHP.Parser.Statement
   , parseClassMemberInContext
   , ClassContext (..)
   , parseExpr
+  , parseExprWithGrammarDeferred
   , parseParam
   , parseParamInContext
   , ParamContext (..)
@@ -73,6 +74,18 @@ import Language.PHP.Parser.Internal
 -- initializers) validate the whole initializer themselves.
 parseExpr :: Parser (Expr Span)
 parseExpr = peExpr <$> parseGroupedExprDeferred
+
+-- | Parse an expression with an explicit grammar knot and the same deferred
+-- closure validation as 'parseExpr'. Public expression entry points use this
+-- so folded constant branches can discard closures before they are checked.
+parseExprWithGrammarDeferred :: Grammar -> Parser (Expr Span)
+parseExprWithGrammarDeferred grammar = do
+  deferred <- paramDefaultCheckSuppressed
+  parsed <- withSuppressedParamDefaultCheck (parseGroupedExprWithGrammar grammar)
+  let expr = peExpr parsed
+  when (not deferred && hasDeferredClosureProblem expr) $
+    modifierError "Closures in constant expressions must be static"
+  pure expr
 
 -- | Parse a grouped expression whose result is used as a statement target
 -- (@unset@, @foreach@) with the same deferral as 'parseExpr': nested parameter
@@ -1332,37 +1345,20 @@ directoryOf path =
 constOffset :: Expr Span -> Expr Span -> Maybe ConstScalar
 constOffset base indexExpr = do
   indexValue <- constScalar indexExpr
+  key <- arrayKeyFromScalar indexValue
   case base of
     ExprArray _ items -> do
-      key <- arrayKeyFromScalar indexValue
-      arrayElementAt key items >>= constScalar
+      entries <- constArrayFromItems items
+      lookup key entries
     _ -> do
       baseValue <- constScalar base
       case baseValue of
-        CSArray entries -> do
-          key <- arrayKeyFromScalar indexValue
-          lookup key entries
+        CSArray entries -> lookup key entries
         CSString bytes -> case indexValue of
           CSInt value -> stringOffset (CSString bytes) value
           _ -> Nothing
         _ -> Nothing
   where
-    arrayElementAt wanted items = do
-      entries <- collectEntries 0 [] items
-      lookup wanted entries
-    collectEntries _ entries [] = Just entries
-    collectEntries nextIndex entries (item : rest) = case item of
-      ArrayItemEmpty _ -> Nothing
-      ArrayItem _ _ _ True _ -> Nothing
-      ArrayItem _ (Just keyExpr) value False _ -> do
-        keyScalar <- constScalar keyExpr
-        key <- arrayKeyFromScalar keyScalar
-        let nextIndex' = case key of
-              ArrayKeyInt n -> max nextIndex (n + 1)
-              ArrayKeyString _ -> nextIndex
-        collectEntries nextIndex' ((key, value) : entries) rest
-      ArrayItem _ Nothing value False _ ->
-        collectEntries (nextIndex + 1) ((ArrayKeyInt nextIndex, value) : entries) rest
     stringOffset (CSString bytes) index
       | index >= 0 && index < toInteger (BS.length bytes) =
           Just (CSString (BS.singleton (BS.index bytes (fromInteger index))))
@@ -1407,6 +1403,14 @@ arrayKeyFromScalar :: ConstScalar -> Maybe ArrayKey
 arrayKeyFromScalar = \case
   CSInt n -> Just (ArrayKeyInt n)
   CSString bytes -> Just (arrayKeyFromString bytes)
+  CSBool b -> Just (ArrayKeyInt (if b then 1 else 0))
+  CSNull -> Just (ArrayKeyString BS.empty)
+  CSFloat d
+    | isNaN d || isInfinite d -> Nothing
+    | truncated < phpIntMin || truncated > phpIntMax -> Nothing
+    | otherwise -> Just (ArrayKeyInt truncated)
+    where
+      truncated = truncate d
   _ -> Nothing
 
 arrayKeyFromString :: BS.ByteString -> ArrayKey
@@ -1440,7 +1444,11 @@ arithScalar
   -> (Double -> Double -> Double)
   -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 arithScalar intOp floatOp l r = case (l, r) of
-  (CSInt a, CSInt b) -> Just (intScalar (intOp a b))
+  (CSInt a, CSInt b) ->
+    let result = intOp a b
+    in if result >= phpIntMin && result <= phpIntMax
+         then Just (CSInt result)
+         else Just (CSFloat (floatOp (fromInteger a) (fromInteger b)))
   (CSInt a, CSFloat b) -> Just (CSFloat (floatOp (fromInteger a) b))
   (CSFloat a, CSInt b) -> Just (CSFloat (floatOp a (fromInteger b)))
   (CSFloat a, CSFloat b) -> Just (CSFloat (floatOp a b))

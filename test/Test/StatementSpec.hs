@@ -1988,6 +1988,9 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php class C { public $x = C::class || function () {}; }"
         , "<?php class C { public const X = C::class || function () {}; }"
         , "<?php function f($x = !C::class && function () {}) {}"
+        , "<?php function f($x = [true => false][1] && function () {}) {}"
+        , "<?php function f($x = [...[false]][0] && function () {}) {}"
+        , "<?php function f($x = ((9223372036854775807 + 1025) === 9223372036854777856) || function () {}) {}"
         ]
       assertParsesOk "<?php function f(\n  $x = (\n    __LINE__\n  ) === 2 && function () {}\n) {}"
       assertParsesOk $

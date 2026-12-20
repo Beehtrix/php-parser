@@ -31,7 +31,6 @@ import Language.PHP.Span (Span)
 import Language.PHP.Parser.Lexer (Parser)
 import Language.PHP.Parser.Internal
   ( Grammar (..)
-  , parseExprWithGrammar
   , parseArgList
   , parseCallArgsWith
   , parseMatchArmWith
@@ -43,6 +42,7 @@ import Language.PHP.Parser.Internal
   , isWritable
   )
 import qualified Language.PHP.Parser.Statement as Statement
+import Language.PHP.Parser.Statement (parseExprWithGrammarDeferred)
 
 -- | Compatibility alias for the root span of an expression.
 -- Prefer 'annotation' for access shared across AST node families.
@@ -71,11 +71,16 @@ parseExprWithContextAndBody
   -> (Bool -> Parser (ClassMember Span))
   -> Parser (Expr Span)
 parseExprWithContextAndBody parseBody pMember =
-  parseExprWithGrammar Grammar
+  parseExprWithGrammarDeferred Grammar
     { gBody   = parseBody
     , gMember = pMember
     , gParam  = Statement.parseParamInContext Statement.NonConstructorParam
     }
+
+-- | Parse an expression with a grammar knot and deferred closure validation,
+-- matching 'parseExpr'.
+parseExprWithGrammar :: Grammar -> Parser (Expr Span)
+parseExprWithGrammar = parseExprWithGrammarDeferred
 
 -- | Primary expression parser exposed to public / tests.
 parsePrimaryExpr :: Parser (Expr Span)

@@ -12,6 +12,8 @@ import System.Timeout (timeout)
 import Language.PHP
 import qualified Language.PHP.Parser.Lexer as Lexer
 import qualified Language.PHP.Parser.Expression as ExprParser
+import Language.PHP.Parser.Expression (Grammar (..))
+import qualified Language.PHP.Parser.Statement as Statement
 
 expressionTests :: TestTree
 expressionTests = testGroup "Expression Specifications"
@@ -2862,6 +2864,31 @@ expressionTests = testGroup "Expression Specifications"
       assertEntryOk "parseAttributeGroup" ExprParser.parseAttributeGroup "#[A(function () { return 1; })]"
       assertEntryOk "parseAttribute" ExprParser.parseAttribute "A(function () { return 1; })"
       assertEntryOk "parseLiteral" ExprParser.parseLiteral "\"prefix{$f(function () { return 1; })}suffix\""
+
+  , testCase "Public expression entry points defer folded closure diagnostics (Issue #463)" $ do
+      let assertEntry name p src expectOk =
+            case Lexer.runPHPParser (Lexer.sc *> p) "test.php" src of
+              Left err ->
+                if expectOk
+                  then assertFailure (name ++ " failed: " ++ show err)
+                  else pure ()
+              Right _ ->
+                if expectOk
+                  then pure ()
+                  else assertFailure (name ++ " should reject: " ++ T.unpack src)
+          stmtParser = Statement.parseStmtWithConst
+          memberParser = Statement.parseClassMember
+          grammar = Grammar
+            { gBody = pure []
+            , gMember = const memberParser
+            , gParam = Statement.parseParamInContext Statement.NonConstructorParam
+            }
+          okSrc = "false && function ($x = function () {}) {}"
+      assertEntry "parseExprWith" (ExprParser.parseExprWith stmtParser memberParser) okSrc True
+      assertEntry "parseExprWithContext" (ExprParser.parseExprWithContext stmtParser (const memberParser)) okSrc True
+      assertEntry "parseExprWithContextAndBody" (ExprParser.parseExprWithContextAndBody (pure []) (const memberParser)) okSrc True
+      assertEntry "parseExprWithGrammar" (ExprParser.parseExprWithGrammar grammar) okSrc True
+      assertEntry "parseExprWith" (ExprParser.parseExprWith stmtParser memberParser) "true && function ($x = function () {}) {}" False
 
   , testCase "Closure and arrow function parameters share unified parameter validation (Issue #321)" $ do
       forM_
