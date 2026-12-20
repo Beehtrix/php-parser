@@ -1953,7 +1953,10 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = (\"\\xE9\" === \"é\") && function () {}) {}"
         , "<?php function f($x = ((1e999 - 1e999) > 0) && function () {}) {}"
         , "<?php function f($x = ((1e999 - 1e999) > false) || function () {}) {}"
+        , "<?php function f($x = (\"0\" > null) || function () {}) {}"
+        , "<?php function f($x = (__DIR__ === \".\") && function () {}) {}"
         ]
+      assertParsesOk "<?php function f(\n  $x = (\n    __LINE__\n  ) === 2 && function () {}\n) {}"
       assertParsesOk $
         "<?php function f($x = "
           <> T.concat (replicate 30 "static function ($y = ")

@@ -19,7 +19,7 @@ module Language.PHP.Parser.Statement
 
 import Control.Applicative ((<|>), optional)
 import Control.Monad (void, when, unless)
-import Data.Char (digitToInt, isHexDigit)
+import Data.Char (digitToInt, isAlpha, isHexDigit)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -1130,6 +1130,7 @@ data ConstScalar
   | CSString !BS.ByteString
   | CSBool !Bool
   | CSNull
+  | CSUnknownAbsoluteDirectory
   deriving (Eq, Show)
 
 data ArrayKey
@@ -1144,6 +1145,7 @@ scalarTruthy = \case
   CSString s -> not (BS.null s) && s /= BS.singleton 48
   CSBool b -> b
   CSNull -> False
+  CSUnknownAbsoluteDirectory -> True
 
 literalScalar :: Literal a -> Maybe ConstScalar
 literalScalar = \case
@@ -1242,7 +1244,7 @@ decodeStringEscapes quote = BS.concat . go
 constScalar :: Expr Span -> Maybe ConstScalar
 constScalar = \case
   ExprLit _ lit -> literalScalar lit
-  ExprConstFetch sp qn -> magicConstantScalar sp qn
+  ExprConstFetch _ qn -> magicConstantScalar qn
   ExprUnary _ OpBoolNot e -> CSBool . not <$> constTruthy e
   ExprUnary _ op e -> constScalar e >>= unaryScalar op
   ExprBinary _ op left right -> do
@@ -1252,16 +1254,26 @@ constScalar = \case
   ExprArrayAccess _ base (Just indexExpr) -> constOffset base indexExpr
   _ -> Nothing
 
-magicConstantScalar :: Span -> QualifiedName Span -> Maybe ConstScalar
-magicConstantScalar sp (QualifiedName _ NameUnqualified [name]) =
+magicConstantScalar :: QualifiedName Span -> Maybe ConstScalar
+magicConstantScalar (QualifiedName sp NameUnqualified [name]) =
   case T.toLower name of
     "__line__" -> Just (CSInt (toInteger (posLine (spanStart sp))))
     "__file__" -> Just (CSString (TE.encodeUtf8 (T.pack path)))
-    "__dir__" -> Just (CSString (TE.encodeUtf8 (T.pack (directoryOf path))))
+    "__dir__" ->
+      if isAbsolutePath path
+        then Just (CSString (TE.encodeUtf8 (T.pack (directoryOf path))))
+        else Just CSUnknownAbsoluteDirectory
     _ -> Nothing
   where
     path = posFile (spanStart sp)
 magicConstantScalar _ _ = Nothing
+
+isAbsolutePath :: FilePath -> Bool
+isAbsolutePath path = case path of
+  ('/':_) -> True
+  ('\\':_) -> True
+  (drive:':' : separator : _) -> isAlpha drive && (separator == '/' || separator == '\\')
+  _ -> False
 
 directoryOf :: FilePath -> FilePath
 directoryOf path =
@@ -1365,6 +1377,14 @@ compareScalar _ _ = Nothing
 relationalScalar
   :: (Ordering -> Bool) -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 relationalScalar check l r
+  | CSString lString <- l, CSNull <- r =
+      Just (CSBool (check (compare lString BS.empty)))
+  | CSNull <- l, CSString rString <- r =
+      Just (CSBool (check (compare BS.empty rString)))
+  | CSUnknownAbsoluteDirectory <- l, CSNull <- r =
+      Just (CSBool (check GT))
+  | CSNull <- l, CSUnknownAbsoluteDirectory <- r =
+      Just (CSBool (check LT))
   | isBoolOrNull l || isBoolOrNull r =
       Just (CSBool (check (compare (scalarTruthy l) (scalarTruthy r))))
   | isNaNValue l || isNaNValue r = Just (CSBool False)
@@ -1374,6 +1394,11 @@ relationalScalar check l r
       CSBool _ -> True
       CSNull -> True
       _ -> False
+
+unknownDirectoryEqualsString :: BS.ByteString -> Maybe Bool
+unknownDirectoryEqualsString bytes
+  | isAbsolutePath (BSC.unpack bytes) = Nothing
+  | otherwise = Just False
 
 -- | Equality for scalar constants, only where PHP's comparison is unambiguous.
 eqScalar :: ConstScalar -> ConstScalar -> Maybe Bool
@@ -1385,7 +1410,19 @@ eqScalar l r = case (l, r) of
   (CSBool a, CSBool b) -> Just (a == b)
   (CSNull, CSNull) -> Just True
   (CSString a, CSString b) | a == b -> Just True
+  (CSUnknownAbsoluteDirectory, CSString b) -> unknownDirectoryEqualsString b
+  (CSString b, CSUnknownAbsoluteDirectory) -> unknownDirectoryEqualsString b
+  (CSUnknownAbsoluteDirectory, CSNull) -> Just False
+  (CSNull, CSUnknownAbsoluteDirectory) -> Just False
+  (CSUnknownAbsoluteDirectory, CSBool b) -> Just b
+  (CSBool b, CSUnknownAbsoluteDirectory) -> Just b
   _ -> Nothing
+
+identicalScalar :: ConstScalar -> ConstScalar -> Maybe Bool
+identicalScalar CSUnknownAbsoluteDirectory CSUnknownAbsoluteDirectory = Just True
+identicalScalar CSUnknownAbsoluteDirectory (CSString b) = unknownDirectoryEqualsString b
+identicalScalar (CSString b) CSUnknownAbsoluteDirectory = unknownDirectoryEqualsString b
+identicalScalar l r = Just (l == r)
 
 binaryScalar :: BinOp -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 binaryScalar op l r = case op of
@@ -1412,8 +1449,8 @@ binaryScalar op l r = case op of
   OpLogicalAnd -> Just (CSBool (scalarTruthy l && scalarTruthy r))
   OpLogicalOr -> Just (CSBool (scalarTruthy l || scalarTruthy r))
   OpLogicalXor -> Just (CSBool (scalarTruthy l /= scalarTruthy r))
-  OpIdentical -> Just (CSBool (l == r))
-  OpNotIdentical -> Just (CSBool (l /= r))
+  OpIdentical -> CSBool <$> identicalScalar l r
+  OpNotIdentical -> CSBool . not <$> identicalScalar l r
   OpEq -> CSBool <$> eqScalar l r
   OpNotEq -> (CSBool . not) <$> eqScalar l r
   OpLt -> relationalScalar (== LT) l r
