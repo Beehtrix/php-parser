@@ -1902,6 +1902,8 @@ statementTests = testGroup "Statement & Declaration Specifications"
             , "<?php function f($x = C::class && function () {}) {}"
             , "<?php unset($a[true && function ($x = function () {}) {}]);"
             , "<?php foreach ($items as $a[true && function ($x = function () {}) {}]) {}"
+            , "<?php function f($x = (1 << 0) && function () {}) {}"
+            , "<?php function f($x = (\"9223372036854775808\" != \"9223372036854775809\") && function () {}) {}"
             ]
       forM_ rejected $ \src ->
         case parseProgram "test.php" src of
@@ -1991,6 +1993,14 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = [true => false][1] && function () {}) {}"
         , "<?php function f($x = [...[false]][0] && function () {}) {}"
         , "<?php function f($x = ((9223372036854775807 + 1025) === 9223372036854777856) || function () {}) {}"
+        , "<?php function f($x = (1 << 1) || function () {}) {}"
+        , "<?php function f($x = (1 | 2) || function () {}) {}"
+        , "<?php function f($x = (2 ** 3) || function () {}) {}"
+        , "<?php function f($x = ([1] > []) || function () {}) {}"
+        , "<?php function f($x = ([] < [1]) || function () {}) {}"
+        , "<?php function f($x = ((bool) 1) || function () {}) {}"
+        , "<?php function f($x = ((bool) 0) && function () {}) {}"
+        , "<?php function f($x = (\"9223372036854775808\" == \"9223372036854775809\") && function () {}) {}"
         ]
       assertParsesOk "<?php function f(\n  $x = (\n    __LINE__\n  ) === 2 && function () {}\n) {}"
       assertParsesOk $

@@ -20,6 +20,7 @@ module Language.PHP.Parser.Statement
 
 import Control.Applicative ((<|>), optional)
 import Control.Monad (void, when, unless)
+import Data.Bits ((.&.), (.|.), xor)
 import Data.Char (digitToInt, isAlpha, isHexDigit)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
@@ -83,7 +84,7 @@ parseExprWithGrammarDeferred grammar = do
   deferred <- paramDefaultCheckSuppressed
   parsed <- withSuppressedParamDefaultCheck (parseGroupedExprWithGrammar grammar)
   let expr = peExpr parsed
-  when (not deferred && hasDeferredClosureProblem expr) $
+  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem expr) $
     modifierError "Closures in constant expressions must be static"
   pure expr
 
@@ -95,7 +96,8 @@ parseGroupedExprDeferred :: Parser ParsedExpr
 parseGroupedExprDeferred = do
   deferred <- paramDefaultCheckSuppressed
   parsed <- withSuppressedParamDefaultCheck parseGroupedExpr
-  when (not deferred && hasDeferredClosureProblem (peExpr parsed)) $
+  let expr = peExpr parsed
+  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem expr) $
     modifierError "Closures in constant expressions must be static"
   pure parsed
 
@@ -1096,11 +1098,24 @@ containsNew = maybe False getAny . queryExpr (\case
 -- closure answers @Just (Any False)@, so its body (a separate scope) is left
 -- unvisited, exactly as 'containsNew' treats it.
 containsNonStaticClosure :: Expr Span -> Bool
-containsNonStaticClosure = maybe False getAny . queryExpr (\case
-  ExprClosure _ _ _ isStatic _ _ _ _ -> Just (Any (not isStatic))
-  ExprArrowFunction {}               -> Just (Any False)
-  _                                  -> Nothing)
-  . pruneFoldedConstantBranches
+containsNonStaticClosure expr
+  | not (hasClosureSyntax expr) = False
+  | otherwise =
+      maybe False getAny (queryExpr (\case
+        ExprClosure _ _ _ isStatic _ _ _ _ -> Just (Any (not isStatic))
+        ExprArrowFunction {}               -> Just (Any False)
+        _                                  -> Nothing)
+        (pruneFoldedConstantBranches expr))
+
+-- | Cheap syntactic check for the only constructs that can carry a deferred
+-- closure diagnostic: closures, arrow functions and anonymous classes. Avoids
+-- constant-branch pruning and constant evaluation for ordinary expressions.
+hasClosureSyntax :: Expr Span -> Bool
+hasClosureSyntax = getAny . queryExpr (\case
+  ExprClosure {}       -> Any True
+  ExprArrowFunction {} -> Any True
+  ExprNewAnonClass {}  -> Any True
+  _                    -> mempty)
 
 -- | Remove branches that PHP evaluates away while validating a constant
 -- expression. PHP folds literal operands of short-circuit operators,
@@ -1302,6 +1317,7 @@ constScalar = \case
   ExprLit _ lit -> literalScalar lit
   ExprConstFetch _ qn -> magicConstantScalar qn
   ExprArray _ items -> CSArray <$> constArrayFromItems items
+  ExprCast _ cast e -> constScalar e >>= castScalar cast
   ExprUnary _ OpBoolNot e -> CSBool . not <$> constTruthy e
   ExprUnary _ op e -> constScalar e >>= unaryScalar op
   ExprBinary _ op left right -> do
@@ -1439,6 +1455,117 @@ unaryScalar op v = case (op, v) of
   (OpBoolNot, _) -> Just (CSBool (not (scalarTruthy v)))
   _ -> Nothing
 
+-- | Fold compile-time casts (PHP 8.5 allows casts in constant expressions).
+castScalar :: CastType -> ConstScalar -> Maybe ConstScalar
+castScalar cast value = case cast of
+  CastBool -> Just (CSBool (scalarTruthy value))
+  CastInt -> case value of
+    CSInt n -> Just (CSInt n)
+    CSFloat d -> CSInt <$> doubleToInt d
+    CSBool b -> Just (CSInt (if b then 1 else 0))
+    CSNull -> Just (CSInt 0)
+    CSString bytes -> CSInt <$> numericStringToInt bytes
+    CSArray entries -> Just (CSInt (if null entries then 0 else 1))
+    CSUnknownPath _ -> Nothing
+  CastFloat -> case value of
+    CSInt n -> Just (CSFloat (fromInteger n))
+    CSFloat d -> Just (CSFloat d)
+    CSBool b -> Just (CSFloat (if b then 1 else 0))
+    CSNull -> Just (CSFloat 0)
+    CSString bytes -> CSFloat <$> numericStringToFloat bytes
+    CSArray entries -> Just (CSFloat (if null entries then 0 else 1))
+    CSUnknownPath _ -> Nothing
+  CastString -> case value of
+    CSString bytes -> Just (CSString bytes)
+    CSInt n -> Just (CSString (BSC.pack (show n)))
+    CSBool b -> Just (CSString (if b then BSC.pack "1" else BS.empty))
+    CSNull -> Just (CSString BS.empty)
+    CSFloat _ -> Nothing
+    CSArray _ -> Nothing
+    CSUnknownPath _ -> Nothing
+  CastArray -> case value of
+    CSArray entries -> Just (CSArray entries)
+    CSNull -> Just (CSArray [])
+    CSUnknownPath _ -> Nothing
+    scalar -> Just (CSArray [(ArrayKeyInt 0, scalar)])
+  CastObject -> Nothing
+
+doubleToInt :: Double -> Maybe Integer
+doubleToInt d
+  | isNaN d || isInfinite d = Nothing
+  | truncated < phpIntMin || truncated > phpIntMax = Nothing
+  | otherwise = Just truncated
+  where
+    truncated = truncate d
+
+numericStringToInt :: BS.ByteString -> Maybe Integer
+numericStringToInt bytes = case numericStringValue bytes of
+  Just (NumericInt n) -> Just n
+  Just (NumericFloat d) -> doubleToInt d
+  Just (NumericOverflowFloat d) -> doubleToInt d
+  Nothing -> Nothing
+
+numericStringToFloat :: BS.ByteString -> Maybe Double
+numericStringToFloat bytes = numericStringValue bytes >>= numericValueDouble
+
+wrapInt64 :: Integer -> Integer
+wrapInt64 n =
+  let modulus = 2 ^ (64 :: Int)
+      m = n `mod` modulus
+  in if m >= 2 ^ (63 :: Int) then m - modulus else m
+
+powScalar :: ConstScalar -> ConstScalar -> Maybe ConstScalar
+powScalar l r = case (l, r) of
+  (CSInt a, CSInt b)
+    | b >= 0 ->
+        case powInteger a b of
+          Just value | value >= phpIntMin && value <= phpIntMax -> Just (CSInt value)
+          _ -> Just (CSFloat (fromInteger a ** fromInteger b))
+    | a /= 0 -> Just (CSFloat (fromInteger a ** fromInteger b))
+    | otherwise -> Nothing
+  (CSInt a, CSFloat b) -> Just (CSFloat (fromInteger a ** b))
+  (CSFloat a, CSInt b) -> Just (CSFloat (a ** fromInteger b))
+  (CSFloat a, CSFloat b) -> Just (CSFloat (a ** b))
+  _ -> Nothing
+  where
+    powInteger base exponent
+      | exponent == 0 = Just 1
+      | base == 0 = Just 0
+      | base == 1 = Just 1
+      | base == -1 = Just (if even exponent then 1 else -1)
+      | exponent > 64 = Nothing
+      | otherwise = Just (base ^ exponent)
+
+bitOperand :: ConstScalar -> Maybe Integer
+bitOperand = \case
+  CSInt n -> Just n
+  CSBool b -> Just (if b then 1 else 0)
+  _ -> Nothing
+
+bitwiseScalar
+  :: (Integer -> Integer -> Integer)
+  -> ConstScalar -> ConstScalar -> Maybe ConstScalar
+bitwiseScalar op l r = do
+  a <- bitOperand l
+  b <- bitOperand r
+  Just (CSInt (wrapInt64 (op a b)))
+
+shiftLeftScalar :: ConstScalar -> ConstScalar -> Maybe ConstScalar
+shiftLeftScalar l r = case (bitOperand l, bitOperand r) of
+  (Just a, Just b)
+    | b < 0 -> Nothing
+    | b >= 64 -> Just (CSInt 0)
+    | otherwise -> Just (CSInt (wrapInt64 (a * (2 ^ b))))
+  _ -> Nothing
+
+shiftRightScalar :: ConstScalar -> ConstScalar -> Maybe ConstScalar
+shiftRightScalar l r = case (bitOperand l, bitOperand r) of
+  (Just a, Just b)
+    | b < 0 -> Nothing
+    | b >= 64 -> Just (CSInt (if a < 0 then -1 else 0))
+    | otherwise -> Just (CSInt (a `div` (2 ^ b)))
+  _ -> Nothing
+
 arithScalar
   :: (Integer -> Integer -> Integer)
   -> (Double -> Double -> Double)
@@ -1470,7 +1597,36 @@ compareScalar (CSFloat a) (CSInt b)
   | isNaN a = Nothing
   | otherwise = Just (compare a (fromInteger b))
 compareScalar (CSString a) (CSString b) = compareNumericStrings a b
+compareScalar (CSArray a) (CSArray b) = compareConstArrays a b
 compareScalar _ _ = Nothing
+
+-- | PHP's array ordering: shorter arrays are smaller; with equal counts the
+-- entries of the left array are compared in key order against the right one.
+compareConstArrays
+  :: [(ArrayKey, ConstScalar)] -> [(ArrayKey, ConstScalar)] -> Maybe Ordering
+compareConstArrays a b
+  | length a /= length b = Just (compare (length a) (length b))
+  | otherwise = go a
+  where
+    go [] = Just EQ
+    go ((key, value) : rest) = case lookup key b of
+      Nothing -> Nothing
+      Just otherValue -> do
+        ordering <- compareConstArrayValue value otherValue
+        case ordering of
+          EQ -> go rest
+          _ -> Just ordering
+
+compareConstArrayValue :: ConstScalar -> ConstScalar -> Maybe Ordering
+compareConstArrayValue l r
+  | isBoolOrNull l || isBoolOrNull r = Just (compare (scalarTruthy l) (scalarTruthy r))
+  | isNaNValue l || isNaNValue r = Nothing
+  | otherwise = compareScalar l r
+  where
+    isBoolOrNull = \case
+      CSBool _ -> True
+      CSNull -> True
+      _ -> False
 
 -- | Compare two PHP strings using numeric comparison when both parse as
 -- numbers, but fall back to byte comparison when unequal numeric strings
@@ -1479,14 +1635,26 @@ compareNumericStrings :: BS.ByteString -> BS.ByteString -> Maybe Ordering
 compareNumericStrings a b =
   case (numericStringValue a, numericStringValue b) of
     (Just x, Just y)
-      | x == y, NumericFloat value <- x, isInfinite value, a /= b ->
+      | a /= b, x == y,
+        numericStringNeedsByteFallback x,
+        numericStringNeedsByteFallback y ->
           Just (compare a b)
       | otherwise -> compareNumericValues x y
     _ -> Just (compare a b)
 
+-- | Numeric strings whose float conversion lost range information (integer-form
+-- digits beyond int64, or an overflowing decimal exponent) fall back to byte
+-- comparison when they compare equal as floats, matching PHP.
+numericStringNeedsByteFallback :: NumericValue -> Bool
+numericStringNeedsByteFallback = \case
+  NumericFloat value -> isInfinite value
+  NumericOverflowFloat _ -> True
+  _ -> False
+
 relationalScalar
   :: (Ordering -> Bool) -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 relationalScalar check l r
+  | CSArray _ <- l, CSArray _ <- r = CSBool . check <$> compareScalar l r
   | CSArray _ <- l = Nothing
   | CSArray _ <- r = Nothing
   | CSString lString <- l, CSNull <- r =
@@ -1515,6 +1683,7 @@ unknownAbsolutePathEqualsString bytes
 data NumericValue
   = NumericInt !Integer
   | NumericFloat !Double
+  | NumericOverflowFloat !Double
   deriving (Eq, Show)
 
 numericStringValue :: BS.ByteString -> Maybe NumericValue
@@ -1539,7 +1708,7 @@ numericStringValue bytes = do
             let signed = sign * digitsToInteger integerDigits
             in if signed >= phpIntMin && signed <= phpIntMax
                  then Just (NumericInt signed)
-                 else Just (NumericFloat (fromInteger signed))
+                 else Just (NumericOverflowFloat (fromInteger signed))
           else
             let mantissaDigits = integerDigits ++ fractionDigits
                 significant = dropWhile (== '0') mantissaDigits
@@ -1587,9 +1756,16 @@ numericStringValue bytes = do
 
 compareNumericValues :: NumericValue -> NumericValue -> Maybe Ordering
 compareNumericValues (NumericInt a) (NumericInt b) = Just (compare a b)
-compareNumericValues (NumericInt a) (NumericFloat b) = compareFiniteFloats (fromInteger a) b
-compareNumericValues (NumericFloat a) (NumericInt b) = compareFiniteFloats a (fromInteger b)
-compareNumericValues (NumericFloat a) (NumericFloat b) = compareFiniteFloats a b
+compareNumericValues a b = do
+  x <- numericValueDouble a
+  y <- numericValueDouble b
+  compareFiniteFloats x y
+
+numericValueDouble :: NumericValue -> Maybe Double
+numericValueDouble = \case
+  NumericInt n -> Just (fromInteger n)
+  NumericFloat d -> Just d
+  NumericOverflowFloat d -> Just d
 
 compareFiniteFloats :: Double -> Double -> Maybe Ordering
 compareFiniteFloats x y
@@ -1684,6 +1860,12 @@ binaryScalar op l r = case op of
   OpMod -> case (l, r) of
     (CSInt a, CSInt b) | b /= 0 -> Just (CSInt (a `rem` b))
     _ -> Nothing
+  OpPow -> powScalar l r
+  OpBitAnd -> bitwiseScalar (.&.) l r
+  OpBitOr -> bitwiseScalar (.|.) l r
+  OpBitXor -> bitwiseScalar xor l r
+  OpShiftLeft -> shiftLeftScalar l r
+  OpShiftRight -> shiftRightScalar l r
   OpConcat -> case (l, r) of
     (CSString a, CSString b) -> Just (CSString (BS.append a b))
     _ -> Nothing
@@ -1784,9 +1966,11 @@ hasDeferredMemberClosure expr =
 -- closure diagnostic: a nested parameter default with a non-static closure,
 -- or a class-like declaration whose member initializer has one.
 hasDeferredClosureProblem :: Expr Span -> Bool
-hasDeferredClosureProblem expr =
-  any nestedDefaultHasClosure (allParamsExpr pruned)
-    || hasDeferredMemberClosure pruned
+hasDeferredClosureProblem expr
+  | not (hasClosureSyntax expr) = False
+  | otherwise =
+      any nestedDefaultHasClosure (allParamsExpr pruned)
+        || hasDeferredMemberClosure pruned
   where
     pruned = pruneFoldedConstantBranches expr
     nestedDefaultHasClosure param = maybe False containsNonStaticClosure (paramDefault param)
@@ -1796,6 +1980,7 @@ hasDeferredClosureProblem expr =
 -- traversed once over the surviving expression.
 paramDefaultProblem :: Expr Span -> Maybe String
 paramDefaultProblem expr
+  | not (hasClosureSyntax expr) = Nothing
   | containsNonStaticClosure pruned = Just message
   | hasDeferredClosureProblem pruned = Just message
   | otherwise = Nothing
