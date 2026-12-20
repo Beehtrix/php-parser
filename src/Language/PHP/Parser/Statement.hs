@@ -20,7 +20,7 @@ module Language.PHP.Parser.Statement
 
 import Control.Applicative ((<|>), optional)
 import Control.Monad (void, when, unless)
-import Data.Bits ((.&.), (.|.), xor)
+import Data.Bits ((.&.), (.|.), complement, xor)
 import Data.Char (digitToInt, isAlpha, isHexDigit)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
@@ -84,7 +84,7 @@ parseExprWithGrammarDeferred grammar = do
   deferred <- paramDefaultCheckSuppressed
   parsed <- withSuppressedParamDefaultCheck (parseGroupedExprWithGrammar grammar)
   let expr = peExpr parsed
-  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem expr) $
+  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem emptyMagicContext expr) $
     modifierError "Closures in constant expressions must be static"
   pure expr
 
@@ -97,7 +97,7 @@ parseGroupedExprDeferred = do
   deferred <- paramDefaultCheckSuppressed
   parsed <- withSuppressedParamDefaultCheck parseGroupedExpr
   let expr = peExpr parsed
-  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem expr) $
+  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem emptyMagicContext expr) $
     modifierError "Closures in constant expressions must be static"
   pure parsed
 
@@ -1097,15 +1097,15 @@ containsNew = maybe False getAny . queryExpr (\case
 -- @static@ form ("Closures in constant expressions must be static"). A static
 -- closure answers @Just (Any False)@, so its body (a separate scope) is left
 -- unvisited, exactly as 'containsNew' treats it.
-containsNonStaticClosure :: Expr Span -> Bool
-containsNonStaticClosure expr
+containsNonStaticClosure :: MagicContext -> Expr Span -> Bool
+containsNonStaticClosure ctx expr
   | not (hasClosureSyntax expr) = False
   | otherwise =
       maybe False getAny (queryExpr (\case
         ExprClosure _ _ _ isStatic _ _ _ _ -> Just (Any (not isStatic))
         ExprArrowFunction {}               -> Just (Any False)
         _                                  -> Nothing)
-        (pruneFoldedConstantBranches expr))
+        (pruneFoldedConstantBranches ctx expr))
 
 -- | Cheap syntactic check for the only constructs that can carry a deferred
 -- closure diagnostic: closures, arrow functions and anonymous classes. Avoids
@@ -1117,43 +1117,61 @@ hasClosureSyntax = getAny . queryExpr (\case
   ExprNewAnonClass {}  -> Any True
   _                    -> mempty)
 
+-- | Declaration context that decides the value of contextual magic constants
+-- (@__CLASS__@, @__TRAIT__@, @__FUNCTION__@, @__METHOD__@). A 'Nothing' field
+-- leaves the constant unknown, so folding stays conservative.
+data MagicContext = MagicContext
+  { magicClass    :: !(Maybe T.Text)
+  , magicTrait    :: !(Maybe T.Text)
+  , magicFunction :: !(Maybe T.Text)
+  , magicMethod   :: !(Maybe T.Text)
+  } deriving (Eq, Show)
+
+emptyMagicContext :: MagicContext
+emptyMagicContext = MagicContext Nothing Nothing Nothing Nothing
+
+-- | Context inside a closure or arrow function: the function name is
+-- @{closure}@ while the enclosing class context stays in force.
+closureMagicContext :: MagicContext -> MagicContext
+closureMagicContext ctx = ctx { magicFunction = Just "{closure}", magicMethod = Just "{closure}" }
+
 -- | Remove branches that PHP evaluates away while validating a constant
 -- expression. PHP folds literal operands of short-circuit operators,
 -- ternaries and null-coalescing before it rejects non-static closures in the
 -- surviving expression, so @false && function () {}@ is valid PHP.
-pruneFoldedConstantBranches :: Expr Span -> Expr Span
-pruneFoldedConstantBranches = transformExpr prune
+pruneFoldedConstantBranches :: MagicContext -> Expr Span -> Expr Span
+pruneFoldedConstantBranches ctx = transformExpr prune
   where
     prune expr = case expr of
       ExprBinary a op left right
         | op == OpBoolAnd || op == OpLogicalAnd ->
-            case constTruthy left of
+            case constTruthy ctx left of
               Just False -> boolLit a False
               Just True  -> foldBoolRight a op left right
               Nothing    -> expr
         | op == OpBoolOr || op == OpLogicalOr ->
-            case constTruthy left of
+            case constTruthy ctx left of
               Just True  -> boolLit a True
               Just False -> foldBoolRight a op left right
               Nothing    -> expr
       ExprTernary _ cond Nothing falseBranch ->
-        case constTruthy cond of
+        case constTruthy ctx cond of
           Just True  -> cond
           Just False -> falseBranch
           Nothing    -> expr
       ExprTernary _ cond (Just trueBranch) falseBranch ->
-        case constTruthy cond of
+        case constTruthy ctx cond of
           Just True  -> trueBranch
           Just False -> falseBranch
           Nothing    -> expr
       ExprNullCoalesce _ left right ->
-        case constIsNull left of
+        case constIsNull ctx left of
           Just True  -> right
           Just False -> left
           Nothing    -> expr
       _ -> expr
 
-    foldBoolRight a op left right = case constTruthy right of
+    foldBoolRight a op left right = case constTruthy ctx right of
       Just b -> boolLit a b
       Nothing -> ExprBinary a op left right
 
@@ -1312,23 +1330,23 @@ encodeCodePointUtf8 value
 
 -- | Fold compile-time scalar operators conservatively. Mixed types and
 -- operations whose PHP result is not obvious are left unfolded.
-constScalar :: Expr Span -> Maybe ConstScalar
-constScalar = \case
+constScalar :: MagicContext -> Expr Span -> Maybe ConstScalar
+constScalar ctx = \case
   ExprLit _ lit -> literalScalar lit
-  ExprConstFetch _ qn -> magicConstantScalar qn
-  ExprArray _ items -> CSArray <$> constArrayFromItems items
-  ExprCast _ cast e -> constScalar e >>= castScalar cast
-  ExprUnary _ OpBoolNot e -> CSBool . not <$> constTruthy e
-  ExprUnary _ op e -> constScalar e >>= unaryScalar op
+  ExprConstFetch _ qn -> magicConstantScalar ctx qn
+  ExprArray _ items -> CSArray <$> constArrayFromItems ctx items
+  ExprCast _ cast e -> constScalar ctx e >>= castScalar cast
+  ExprUnary _ OpBoolNot e -> CSBool . not <$> constTruthy ctx e
+  ExprUnary _ op e -> constScalar ctx e >>= unaryScalar op
   ExprBinary _ op left right -> do
-    l <- constScalar left
-    r <- constScalar right
+    l <- constScalar ctx left
+    r <- constScalar ctx right
     binaryScalar op l r
-  ExprArrayAccess _ base (Just indexExpr) -> constOffset base indexExpr
+  ExprArrayAccess _ base (Just indexExpr) -> constOffset ctx base indexExpr
   _ -> Nothing
 
-magicConstantScalar :: QualifiedName Span -> Maybe ConstScalar
-magicConstantScalar (QualifiedName sp NameUnqualified [name]) =
+magicConstantScalar :: MagicContext -> QualifiedName Span -> Maybe ConstScalar
+magicConstantScalar ctx (QualifiedName sp NameUnqualified [name]) =
   case T.toLower name of
     "__line__" -> Just (CSInt (toInteger (posLine (spanStart sp))))
     "__file__" ->
@@ -1339,10 +1357,14 @@ magicConstantScalar (QualifiedName sp NameUnqualified [name]) =
       if isAbsolutePath path
         then Just (CSString (TE.encodeUtf8 (T.pack (directoryOf path))))
         else Just (CSUnknownPath UnknownDirectoryPath)
+    "__class__" -> CSString . TE.encodeUtf8 <$> magicClass ctx
+    "__trait__" -> CSString . TE.encodeUtf8 <$> magicTrait ctx
+    "__function__" -> CSString . TE.encodeUtf8 <$> magicFunction ctx
+    "__method__" -> CSString . TE.encodeUtf8 <$> magicMethod ctx
     _ -> Nothing
   where
     path = posFile (spanStart sp)
-magicConstantScalar _ = Nothing
+magicConstantScalar _ _ = Nothing
 
 isAbsolutePath :: FilePath -> Bool
 isAbsolutePath path = case path of
@@ -1358,16 +1380,16 @@ directoryOf path =
     (_, _ : remainder) -> if null remainder then "/" else reverse remainder
 
 -- | Fold a constant array or string offset (`[false][0]`, `"0"[0]`).
-constOffset :: Expr Span -> Expr Span -> Maybe ConstScalar
-constOffset base indexExpr = do
-  indexValue <- constScalar indexExpr
+constOffset :: MagicContext -> Expr Span -> Expr Span -> Maybe ConstScalar
+constOffset ctx base indexExpr = do
+  indexValue <- constScalar ctx indexExpr
   key <- arrayKeyFromScalar indexValue
   case base of
     ExprArray _ items -> do
-      entries <- constArrayFromItems items
+      entries <- constArrayFromItems ctx items
       lookup key entries
     _ -> do
-      baseValue <- constScalar base
+      baseValue <- constScalar ctx base
       case baseValue of
         CSArray entries -> lookup key entries
         CSString bytes -> case key of
@@ -1383,33 +1405,41 @@ constOffset base indexExpr = do
 -- | Constant array entries in order, with later keys winning and spreads
 -- unpacked as PHP does, for compile-time folding of array comparisons, union
 -- and offsets.
-constArrayFromItems :: [ArrayItem Span] -> Maybe [(ArrayKey, ConstScalar)]
-constArrayFromItems = go 0 []
+constArrayFromItems :: MagicContext -> [ArrayItem Span] -> Maybe [(ArrayKey, ConstScalar)]
+constArrayFromItems ctx = go Nothing []
   where
     go _ entries [] = Just entries
     go nextIndex entries (item : rest) = case item of
       ArrayItemEmpty _ -> Nothing
       ArrayItem _ _ value True _ -> do
-        spreadEntries <- constScalar value >>= \case
+        spreadEntries <- constScalar ctx value >>= \case
           CSArray es -> Just es
           _ -> Nothing
-        let step (index, acc) (key, val) = case key of
-              ArrayKeyInt _ -> (index + 1, setEntry (ArrayKeyInt index) val acc)
-              ArrayKeyString _ -> (index, setEntry key val acc)
+        let step (next, acc) (key, val) = case key of
+              ArrayKeyInt _ ->
+                let (index, next') = takeAutoKey next
+                in (next', setEntry (ArrayKeyInt index) val acc)
+              ArrayKeyString _ -> (next, setEntry key val acc)
             (nextIndex', entries') = foldl step (nextIndex, entries) spreadEntries
         go nextIndex' entries' rest
       ArrayItem _ _ _ False True -> Nothing
       ArrayItem _ (Just keyExpr) value False False -> do
-        keyScalar <- constScalar keyExpr
+        keyScalar <- constScalar ctx keyExpr
         key <- arrayKeyFromScalar keyScalar
-        v <- constScalar value
+        v <- constScalar ctx value
         let nextIndex' = case key of
-              ArrayKeyInt n -> max nextIndex (n + 1)
+              ArrayKeyInt n -> Just (maybe (n + 1) (max (n + 1)) nextIndex)
               ArrayKeyString _ -> nextIndex
         go nextIndex' (setEntry key v entries) rest
       ArrayItem _ Nothing value False False -> do
-        v <- constScalar value
-        go (nextIndex + 1) (setEntry (ArrayKeyInt nextIndex) v entries) rest
+        v <- constScalar ctx value
+        let (index, nextIndex') = takeAutoKey nextIndex
+        go nextIndex' (setEntry (ArrayKeyInt index) v entries) rest
+    -- the next automatic key is the largest integer key plus one, even when
+    -- that key is negative; with no integer key yet it starts at zero
+    takeAutoKey next = case next of
+      Nothing -> (0, Just 1)
+      Just i -> (i, Just (i + 1))
     setEntry key value entries
       | any ((== key) . fst) entries =
           map (\(k, v) -> if k == key then (k, value) else (k, v)) entries
@@ -1453,6 +1483,9 @@ unaryScalar op v = case (op, v) of
   (OpUnaryPlus, CSInt n) -> Just (CSInt n)
   (OpUnaryPlus, CSFloat d) -> Just (CSFloat d)
   (OpBoolNot, _) -> Just (CSBool (not (scalarTruthy v)))
+  (OpBitNot, _) -> do
+    n <- bitOperand v
+    Just (CSInt (wrapInt64 (complement n)))
   _ -> Nothing
 
 -- | Fold compile-time casts (PHP 8.5 allows casts in constant expressions).
@@ -1475,20 +1508,23 @@ castScalar cast value = case cast of
     CSString bytes -> CSFloat <$> numericStringToFloat bytes
     CSArray entries -> Just (CSFloat (if null entries then 0 else 1))
     CSUnknownPath _ -> Nothing
-  CastString -> case value of
-    CSString bytes -> Just (CSString bytes)
-    CSInt n -> Just (CSString (BSC.pack (show n)))
-    CSBool b -> Just (CSString (if b then BSC.pack "1" else BS.empty))
-    CSNull -> Just (CSString BS.empty)
-    CSFloat _ -> Nothing
-    CSArray _ -> Nothing
-    CSUnknownPath _ -> Nothing
+  CastString -> CSString <$> scalarToString value
   CastArray -> case value of
     CSArray entries -> Just (CSArray entries)
     CSNull -> Just (CSArray [])
     CSUnknownPath _ -> Nothing
     scalar -> Just (CSArray [(ArrayKeyInt 0, scalar)])
   CastObject -> Nothing
+
+-- | PHP's scalar-to-string conversion for the values whose text is exact.
+-- Floats use the runtime precision setting, so they are left unfolded.
+scalarToString :: ConstScalar -> Maybe BS.ByteString
+scalarToString = \case
+  CSString bytes -> Just bytes
+  CSInt n -> Just (BSC.pack (show n))
+  CSBool b -> Just (if b then BSC.pack "1" else BS.empty)
+  CSNull -> Just BS.empty
+  _ -> Nothing
 
 doubleToInt :: Double -> Maybe Integer
 doubleToInt d
@@ -1513,6 +1549,8 @@ numericScalar :: ConstScalar -> Maybe ConstScalar
 numericScalar = \case
   CSInt n -> Just (CSInt n)
   CSFloat d -> Just (CSFloat d)
+  CSBool b -> Just (CSInt (if b then 1 else 0))
+  CSNull -> Just (CSInt 0)
   CSString bytes -> case numericStringValue bytes of
     Just (NumericInt n) -> Just (CSInt n)
     Just (NumericFloat d) -> Just (CSFloat d)
@@ -1532,10 +1570,14 @@ powScalar l r = do
   r' <- numericScalar r
   case (l', r') of
     (CSInt a, CSInt b)
-          | b >= 0 ->
+      | b >= 0 ->
+          -- PHP computes an integer power exactly and converts an overflowing
+          -- result to float once, so keep the exact integer result.
           case powInteger a b of
-            Just value | value >= phpIntMin && value <= phpIntMax -> Just (CSInt value)
-            _ -> Just (CSFloat (fromInteger a ** fromInteger b))
+            Just value
+              | value >= phpIntMin && value <= phpIntMax -> Just (CSInt value)
+              | otherwise -> Just (CSFloat (doublePowInteger a b))
+            Nothing -> Just (CSFloat (doublePowInteger a b))
       | a /= 0 -> Just (CSFloat (fromInteger a ** fromInteger b))
       | otherwise -> Nothing
     (CSInt a, CSFloat b) -> Just (CSFloat (fromInteger a ** b))
@@ -1543,13 +1585,24 @@ powScalar l r = do
     (CSFloat a, CSFloat b) -> Just (CSFloat (a ** b))
     _ -> Nothing
   where
+    -- | Exact power for any exponent whose result fits in a manageable
+    -- integer; beyond 1100 a base of magnitude two or more is already
+    -- infinite as a double.
     powInteger base exponent
       | exponent == 0 = Just 1
       | base == 0 = Just 0
       | base == 1 = Just 1
       | base == -1 = Just (if even exponent then 1 else -1)
-      | exponent > 64 = Nothing
+      | exponent > 1100 = Nothing
       | otherwise = Just (base ^ exponent)
+    -- | PHP's integer power overflow evaluates by repeated squaring in
+    -- floating point, which rounds differently from libm @pow@.
+    doublePowInteger base exponent = go 1 (fromInteger base) exponent
+      where
+        go acc _ 0 = acc
+        go acc factor e
+          | odd e = go (acc * factor) (factor * factor) (e `div` 2)
+          | otherwise = go acc (factor * factor) (e `div` 2)
 
 bitOperand :: ConstScalar -> Maybe Integer
 bitOperand = \case
@@ -1913,9 +1966,10 @@ binaryScalar op l r = case op of
   OpBitXor -> bitwiseScalar xor l r
   OpShiftLeft -> shiftLeftScalar l r
   OpShiftRight -> shiftRightScalar l r
-  OpConcat -> case (l, r) of
-    (CSString a, CSString b) -> Just (CSString (BS.append a b))
-    _ -> Nothing
+  OpConcat -> do
+    a <- scalarToString l
+    b <- scalarToString r
+    Just (CSString (BS.append a b))
   OpBoolAnd -> Just (CSBool (scalarTruthy l && scalarTruthy r))
   OpBoolOr -> Just (CSBool (scalarTruthy l || scalarTruthy r))
   OpLogicalAnd -> Just (CSBool (scalarTruthy l && scalarTruthy r))
@@ -1934,8 +1988,8 @@ binaryScalar op l r = case op of
 
 -- | PHP's truthiness for a compile-time expression, or 'Nothing' when the
 -- value is not a compile-time constant.
-constTruthy :: Expr Span -> Maybe Bool
-constTruthy expr = case constScalar expr of
+constTruthy :: MagicContext -> Expr Span -> Maybe Bool
+constTruthy ctx expr = case constScalar ctx expr of
   Just value -> Just (scalarTruthy value)
   Nothing -> case expr of
     ExprArray _ items -> arrayTruthy items
@@ -1969,14 +2023,15 @@ arrayTruthy = go False
 -- constant initializer still holds a non-static closure. Member checks for
 -- declarations parsed while a constant-expression initializer is being read
 -- are deferred until the enclosing expression has been pruned.
-hasDeferredMemberClosure :: Expr Span -> Bool
-hasDeferredMemberClosure expr =
+hasDeferredMemberClosure :: MagicContext -> Expr Span -> Bool
+hasDeferredMemberClosure ctx expr =
   any anonClassMemberClosure (allExprs pruned)
     || any stmtListHasClosure (statementLists pruned)
   where
-    pruned = pruneFoldedConstantBranches expr
+    pruned = pruneFoldedConstantBranches ctx expr
     anonClassMemberClosure = \case
-      ExprNewAnonClass _ _ _ _ _ _ members -> classMembersHaveClosure members
+      ExprNewAnonClass _ _ _ _ _ _ members ->
+        classMembersHaveClosure (MagicContext (Just "class@anonymous") Nothing Nothing Nothing) members
       _ -> False
     statementLists e =
       [ stmts
@@ -1996,15 +2051,21 @@ hasDeferredMemberClosure expr =
     stmtListHasClosure stmts =
       any (\stmt -> getAny (foldStmt (\s -> Any (stmtHasClosure s)) stmt)) stmts
     stmtHasClosure = \case
-      StmtClass _ cd -> classMembersHaveClosure (classMembers cd)
-      StmtInterface _ id' -> classMembersHaveClosure (ifaceMembers id')
-      StmtTrait _ td -> classMembersHaveClosure (traitMembers td)
-      StmtEnum _ ed -> classMembersHaveClosure (enumMembers ed)
+      StmtClass _ cd ->
+        classMembersHaveClosure (declarationMagic (Just (identName (className cd))) Nothing) (classMembers cd)
+      StmtInterface _ id' ->
+        classMembersHaveClosure (declarationMagic (Just (identName (ifaceName id'))) Nothing) (ifaceMembers id')
+      StmtTrait _ td ->
+        classMembersHaveClosure (declarationMagic Nothing (Just (identName (traitName td)))) (traitMembers td)
+      StmtEnum _ ed ->
+        classMembersHaveClosure (declarationMagic (Just (identName (enumName ed))) Nothing) (enumMembers ed)
       _ -> False
-    classMembersHaveClosure = any memberHasClosure
-    memberHasClosure = \case
-      MemberConst cd -> any (containsNonStaticClosure . snd) (constItems cd)
-      MemberProperty pd -> any (maybe False containsNonStaticClosure . snd) (propItems pd)
+    declarationMagic classText traitText = MagicContext classText traitText Nothing Nothing
+    identName (Ident _ name) = name
+    classMembersHaveClosure membersCtx = any (memberHasClosure membersCtx)
+    memberHasClosure membersCtx = \case
+      MemberConst cd -> any (containsNonStaticClosure membersCtx . snd) (constItems cd)
+      MemberProperty pd -> any (maybe False (containsNonStaticClosure membersCtx) . snd) (propItems pd)
       MemberMethod _ -> False
       MemberTraitUse _ -> False
       MemberEnumCase _ -> False
@@ -2012,33 +2073,34 @@ hasDeferredMemberClosure expr =
 -- | Whether a surviving constant-expression initializer holds a deferred
 -- closure diagnostic: a nested parameter default with a non-static closure,
 -- or a class-like declaration whose member initializer has one.
-hasDeferredClosureProblem :: Expr Span -> Bool
-hasDeferredClosureProblem expr
+hasDeferredClosureProblem :: MagicContext -> Expr Span -> Bool
+hasDeferredClosureProblem ctx expr
   | not (hasClosureSyntax expr) = False
   | otherwise =
       any nestedDefaultHasClosure (allParamsExpr pruned)
-        || hasDeferredMemberClosure pruned
+        || hasDeferredMemberClosure ctx pruned
   where
-    pruned = pruneFoldedConstantBranches expr
-    nestedDefaultHasClosure param = maybe False containsNonStaticClosure (paramDefault param)
+    pruned = pruneFoldedConstantBranches ctx expr
+    nestedDefaultHasClosure param =
+      maybe False (containsNonStaticClosure (closureMagicContext ctx)) (paramDefault param)
 
 -- | Diagnose a non-static closure in a parameter default. Folded constant
 -- branches are pruned first; nested defaults and deferred member checks are
 -- traversed once over the surviving expression.
-paramDefaultProblem :: Expr Span -> Maybe String
-paramDefaultProblem expr
+paramDefaultProblem :: MagicContext -> Expr Span -> Maybe String
+paramDefaultProblem ctx expr
   | not (hasClosureSyntax expr) = Nothing
-  | containsNonStaticClosure pruned = Just message
-  | hasDeferredClosureProblem pruned = Just message
+  | containsNonStaticClosure ctx pruned = Just message
+  | hasDeferredClosureProblem ctx pruned = Just message
   | otherwise = Nothing
   where
-    pruned = pruneFoldedConstantBranches expr
+    pruned = pruneFoldedConstantBranches ctx expr
     message = "Closures in constant expressions must be static"
 
 -- | Whether a constant expression is @null@; 'Nothing' when it is not a
 -- compile-time constant.
-constIsNull :: Expr Span -> Maybe Bool
-constIsNull expr = case constScalar expr of
+constIsNull :: MagicContext -> Expr Span -> Maybe Bool
+constIsNull ctx expr = case constScalar ctx expr of
   Just CSNull -> Just True
   Just _ -> Just False
   Nothing -> case expr of
@@ -2103,8 +2165,13 @@ data ParamContext
 parseParam :: Parser (Param Span)
 parseParam = parseParamInContext ConstructorParam
 
+-- | Parameter parser used for closure and arrow-function parameter lists (and
+-- the public entry point), so its defaults see closure magic constants.
 parseParamInContext :: ParamContext -> Parser (Param Span)
-parseParamInContext pCtx = withSpan $ do
+parseParamInContext pCtx = parseParamInContextWithMagic pCtx (closureMagicContext emptyMagicContext)
+
+parseParamInContextWithMagic :: ParamContext -> MagicContext -> Parser (Param Span)
+parseParamInContextWithMagic pCtx magicCtx = withSpan $ do
   attrs <- parseAttributes
   (vis, wVis, isRo, isFin) <- parseParamModifiers
   modifiersEnd <- M.getOffset
@@ -2128,7 +2195,7 @@ parseParamInContext pCtx = withSpan $ do
   mDef <- optional (symbol "=" *> Flow.deferParentCheck (do
     defaultValue <- withSuppressedParamDefaultCheck parseExpr
     when (not suppressedDefault) $
-      case paramDefaultProblem defaultValue of
+      case paramDefaultProblem magicCtx defaultValue of
         Just problem -> modifierError problem
         Nothing -> pure ()
     pure defaultValue))
@@ -2213,7 +2280,7 @@ parseParamModifiers = do
 data ClassContext
   = ClassContext !T.Text !Bool !Bool  -- ^ class name, readonly flag, abstract flag
   | AnonClassContext !Bool         -- ^ anonymous class; readonly flag
-  | TraitContext                   -- ^ trait
+  | TraitContext !T.Text          -- ^ trait name
   | EnumContext !T.Text !Bool      -- ^ enum name, backed flag
   | InterfaceContext !T.Text       -- ^ interface name
   deriving (Eq, Show)
@@ -2237,19 +2304,29 @@ parseClassMemberInContext ctx = do
 
 -- | Reject members that PHP forbids in the enclosing declaration kind.
 -- Hooked properties are legal in interfaces (PHP 8.4); bare ones are not.
+-- | Magic-constant context of declarations inside @ctx@ (members, not methods).
+magicContextOf :: ClassContext -> MagicContext
+magicContextOf = \case
+  ClassContext name _ _ -> MagicContext (Just name) Nothing Nothing Nothing
+  AnonClassContext _ -> MagicContext (Just "class@anonymous") Nothing Nothing Nothing
+  TraitContext name -> MagicContext Nothing (Just name) Nothing Nothing
+  EnumContext name _ -> MagicContext (Just name) Nothing Nothing Nothing
+  InterfaceContext name -> MagicContext (Just name) Nothing Nothing Nothing
+
 checkMember :: ClassContext -> ClassMember Span -> Parser ()
 checkMember ctx member = do
   suppressed <- paramDefaultCheckSuppressed
+  let memberMagic = magicContextOf ctx
   case member of
     MemberConst cd
       | any (containsNew . snd) (constItems cd) ->
           forbidden "New expressions are not supported in this context"
-      | not suppressed && (any (containsNonStaticClosure . snd) (constItems cd)
-          || any (hasDeferredClosureProblem . snd) (constItems cd)) ->
+      | not suppressed && (any (containsNonStaticClosure memberMagic . snd) (constItems cd)
+          || any (hasDeferredClosureProblem memberMagic . snd) (constItems cd)) ->
           forbidden "Closures in constant expressions must be static"
     MemberProperty (PropertyDecl _ _ _ _ items _)
-      | not suppressed && (any (maybe False containsNonStaticClosure . snd) items
-          || any (maybe False hasDeferredClosureProblem . snd) items) ->
+      | not suppressed && (any (maybe False (containsNonStaticClosure memberMagic) . snd) items
+          || any (maybe False (hasDeferredClosureProblem memberMagic) . snd) items) ->
           forbidden "Closures in constant expressions must be static"
     _ -> pure ()
   case (ctx, member) of
@@ -2368,7 +2445,17 @@ parseMethod ctx attrs = withSpan $ do
         | not isCtor = NonConstructorParam
         | isAbs      = AbstractConstructorParam
         | otherwise  = ConstructorParam
-  params <- parens (parseParamList (parseParamInContext paramCtx))
+  let (methodClass, methodTrait) = case ctx of
+        ClassContext cName _ _ -> (Just cName, Nothing)
+        AnonClassContext _ -> (Just "class@anonymous", Nothing)
+        TraitContext tName -> (Nothing, Just tName)
+        EnumContext eName _ -> (Just eName, Nothing)
+        InterfaceContext iName -> (Just iName, Nothing)
+      methodMethod = case methodClass of
+        Just cName -> cName <> "::" <> nameText
+        Nothing -> nameText
+      methodMagic = MagicContext methodClass methodTrait (Just nameText) (Just methodMethod)
+  params <- parens (parseParamList (parseParamInContextWithMagic paramCtx methodMagic))
   retType <- parseReturnType
   body <- if isAbs
     then semi *> pure Nothing
@@ -2684,8 +2771,8 @@ parseInterface = withSpan $ do
 parseTrait :: Parser (Stmt Span)
 parseTrait = withSpan $ do
   attrs <- M.try (parseAttributes <* keyword_ "trait")
-  name <- declarationIdentifier
-  members <- braces (Flow.withClassScope Flow.ParentDeferred (M.many (parseClassMemberInContext TraitContext)))
+  name@(Ident _ traitNameText) <- declarationIdentifier
+  members <- braces (Flow.withClassScope Flow.ParentDeferred (M.many (parseClassMemberInContext (TraitContext traitNameText))))
   checkPromotedPropertyCollision members
   pure (\sp -> StmtTrait sp (TraitDecl sp attrs name members))
 
