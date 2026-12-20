@@ -19,10 +19,13 @@ module Language.PHP.Parser.Statement
 
 import Control.Applicative ((<|>), optional)
 import Control.Monad (void, when, unless)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BSC
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Monoid (Any (..))
 import qualified Data.Set as S
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Language.PHP.Parser.Megaparsec as M
 import qualified Text.Megaparsec.Char as C
 
@@ -1123,16 +1126,21 @@ pruneFoldedConstantBranches = transformExpr prune
 data ConstScalar
   = CSInt !Integer
   | CSFloat !Double
-  | CSString !T.Text
+  | CSString !BS.ByteString
   | CSBool !Bool
   | CSNull
   deriving (Eq, Show)
+
+data ArrayKey
+  = ArrayKeyInt !Integer
+  | ArrayKeyString !BS.ByteString
+  deriving (Eq)
 
 scalarTruthy :: ConstScalar -> Bool
 scalarTruthy = \case
   CSInt n -> n /= 0
   CSFloat d -> d /= 0
-  CSString s -> not (T.null s) && s /= "0"
+  CSString s -> not (BS.null s) && s /= BS.singleton 48
   CSBool b -> b
   CSNull -> False
 
@@ -1140,10 +1148,10 @@ literalScalar :: Literal a -> Maybe ConstScalar
 literalScalar = \case
   LitBool _ b -> Just (CSBool b)
   LitNull _ -> Just CSNull
-  LitInt _ n _ -> Just (CSInt n)
+  LitInt _ n _ -> Just (intScalar n)
   LitFloat _ d _ -> Just (CSFloat d)
-  LitString _ s _ -> Just (CSString s)
-  LitHeredoc _ _ content _ _ -> Just (CSString content)
+  LitString _ s _ -> Just (CSString (TE.encodeUtf8 s))
+  LitHeredoc _ _ content _ _ -> Just (CSString (TE.encodeUtf8 content))
   LitInterpolated {} -> Nothing
   LitHeredocInterpolated {} -> Nothing
 
@@ -1164,26 +1172,48 @@ constScalar = \case
 -- | Fold a constant array or string offset (`[false][0]`, `"0"[0]`).
 constOffset :: Expr a -> Expr a -> Maybe ConstScalar
 constOffset base indexExpr = do
-  indexValue <- constScalar indexExpr >>= \case
-    CSInt value -> Just value
-    _ -> Nothing
+  indexValue <- constScalar indexExpr
   case base of
-    ExprArray _ items -> arrayElementAt indexValue items >>= constScalar
-    _ -> constScalar base >>= stringOffset indexValue
+    ExprArray _ items -> do
+      key <- arrayKeyFromScalar indexValue
+      arrayElementAt key items >>= constScalar
+    _ -> case indexValue of
+      CSInt value -> constScalar base >>= stringOffset value
+      _ -> Nothing
   where
-    arrayElementAt wanted = go 0
-      where
-        go _ [] = Nothing
-        go index (item : rest) = case item of
-          ArrayItemEmpty _ -> Nothing
-          ArrayItem _ _ _ True _ -> Nothing
-          ArrayItem _ _ value False _
-            | index == wanted -> Just value
-            | otherwise -> go (index + 1) rest
-    stringOffset (CSString text) index
-      | index >= 0 && index < toInteger (T.length text) =
-          Just (CSString (T.singleton (T.index text (fromInteger index))))
+    arrayElementAt wanted items = do
+      entries <- collectEntries 0 [] items
+      lookup wanted entries
+    collectEntries _ entries [] = Just entries
+    collectEntries nextIndex entries (item : rest) = case item of
+      ArrayItemEmpty _ -> Nothing
+      ArrayItem _ _ _ True _ -> Nothing
+      ArrayItem _ (Just keyExpr) value False _ -> do
+        keyScalar <- constScalar keyExpr
+        key <- arrayKeyFromScalar keyScalar
+        let nextIndex' = case key of
+              ArrayKeyInt n -> max nextIndex (n + 1)
+              ArrayKeyString _ -> nextIndex
+        collectEntries nextIndex' ((key, value) : entries) rest
+      ArrayItem _ Nothing value False _ ->
+        collectEntries (nextIndex + 1) ((ArrayKeyInt nextIndex, value) : entries) rest
+    stringOffset (CSString bytes) index
+      | index >= 0 && index < toInteger (BS.length bytes) =
+          Just (CSString (BS.singleton (BS.index bytes (fromInteger index))))
     stringOffset _ _ = Nothing
+
+arrayKeyFromScalar :: ConstScalar -> Maybe ArrayKey
+arrayKeyFromScalar = \case
+  CSInt n -> Just (ArrayKeyInt n)
+  CSString bytes -> Just (arrayKeyFromString bytes)
+  _ -> Nothing
+
+arrayKeyFromString :: BS.ByteString -> ArrayKey
+arrayKeyFromString bytes =
+  case reads (BSC.unpack bytes) :: [(Integer, String)] of
+    [(n, "")]
+      | n >= phpIntMin && n <= phpIntMax && BSC.pack (show n) == bytes -> ArrayKeyInt n
+    _ -> ArrayKeyString bytes
 
 -- | PHP promotes signed 64-bit integer overflow to a float.
 phpIntMin, phpIntMax :: Integer
@@ -1268,7 +1298,7 @@ binaryScalar op l r = case op of
     (CSInt a, CSInt b) | b /= 0 -> Just (CSInt (a `rem` b))
     _ -> Nothing
   OpConcat -> case (l, r) of
-    (CSString a, CSString b) -> Just (CSString (a <> b))
+    (CSString a, CSString b) -> Just (CSString (BS.append a b))
     _ -> Nothing
   OpBoolAnd -> Just (CSBool (scalarTruthy l && scalarTruthy r))
   OpBoolOr -> Just (CSBool (scalarTruthy l || scalarTruthy r))
