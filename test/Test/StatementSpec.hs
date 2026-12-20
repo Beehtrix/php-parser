@@ -1904,6 +1904,8 @@ statementTests = testGroup "Statement & Declaration Specifications"
             , "<?php foreach ($items as $a[true && function ($x = function () {}) {}]) {}"
             , "<?php function f($x = (1 << 0) && function () {}) {}"
             , "<?php function f($x = (\"9223372036854775808\" != \"9223372036854775809\") && function () {}) {}"
+            , "<?php function f($x = (\"0\" + 0) || function () {}) {}"
+            , "<?php function f($x = (true <=> false) && function () {}) {}"
             ]
       forM_ rejected $ \src ->
         case parseProgram "test.php" src of
@@ -2001,6 +2003,11 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = ((bool) 1) || function () {}) {}"
         , "<?php function f($x = ((bool) 0) && function () {}) {}"
         , "<?php function f($x = (\"9223372036854775808\" == \"9223372036854775809\") && function () {}) {}"
+        , "<?php function f($x = (\"0\" + 0) && function () {}) {}"
+        , "<?php function f($x = \"0\"[\"0\"] && function () {}) {}"
+        , "<?php function f($x = ([\"0\"] > [null]) || function () {}) {}"
+        , "<?php function f($x = (true <=> false) || function () {}) {}"
+        , "<?php function f($x = (((-9223372036854775807 - 1) / -1) === 9223372036854775808) || function () {}) {}"
         ]
       assertParsesOk "<?php function f(\n  $x = (\n    __LINE__\n  ) === 2 && function () {}\n) {}"
       assertParsesOk $

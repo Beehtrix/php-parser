@@ -1370,8 +1370,8 @@ constOffset base indexExpr = do
       baseValue <- constScalar base
       case baseValue of
         CSArray entries -> lookup key entries
-        CSString bytes -> case indexValue of
-          CSInt value -> stringOffset (CSString bytes) value
+        CSString bytes -> case key of
+          ArrayKeyInt value -> stringOffset (CSString bytes) value
           _ -> Nothing
         _ -> Nothing
   where
@@ -1508,6 +1508,18 @@ numericStringToInt bytes = case numericStringValue bytes of
 numericStringToFloat :: BS.ByteString -> Maybe Double
 numericStringToFloat bytes = numericStringValue bytes >>= numericValueDouble
 
+-- | PHP's numeric-string coercion for arithmetic operands.
+numericScalar :: ConstScalar -> Maybe ConstScalar
+numericScalar = \case
+  CSInt n -> Just (CSInt n)
+  CSFloat d -> Just (CSFloat d)
+  CSString bytes -> case numericStringValue bytes of
+    Just (NumericInt n) -> Just (CSInt n)
+    Just (NumericFloat d) -> Just (CSFloat d)
+    Just (NumericOverflowFloat d) -> Just (CSFloat d)
+    Nothing -> Nothing
+  _ -> Nothing
+
 wrapInt64 :: Integer -> Integer
 wrapInt64 n =
   let modulus = 2 ^ (64 :: Int)
@@ -1515,18 +1527,21 @@ wrapInt64 n =
   in if m >= 2 ^ (63 :: Int) then m - modulus else m
 
 powScalar :: ConstScalar -> ConstScalar -> Maybe ConstScalar
-powScalar l r = case (l, r) of
-  (CSInt a, CSInt b)
-    | b >= 0 ->
-        case powInteger a b of
-          Just value | value >= phpIntMin && value <= phpIntMax -> Just (CSInt value)
-          _ -> Just (CSFloat (fromInteger a ** fromInteger b))
-    | a /= 0 -> Just (CSFloat (fromInteger a ** fromInteger b))
-    | otherwise -> Nothing
-  (CSInt a, CSFloat b) -> Just (CSFloat (fromInteger a ** b))
-  (CSFloat a, CSInt b) -> Just (CSFloat (a ** fromInteger b))
-  (CSFloat a, CSFloat b) -> Just (CSFloat (a ** b))
-  _ -> Nothing
+powScalar l r = do
+  l' <- numericScalar l
+  r' <- numericScalar r
+  case (l', r') of
+    (CSInt a, CSInt b)
+          | b >= 0 ->
+          case powInteger a b of
+            Just value | value >= phpIntMin && value <= phpIntMax -> Just (CSInt value)
+            _ -> Just (CSFloat (fromInteger a ** fromInteger b))
+      | a /= 0 -> Just (CSFloat (fromInteger a ** fromInteger b))
+      | otherwise -> Nothing
+    (CSInt a, CSFloat b) -> Just (CSFloat (fromInteger a ** b))
+    (CSFloat a, CSInt b) -> Just (CSFloat (a ** fromInteger b))
+    (CSFloat a, CSFloat b) -> Just (CSFloat (a ** b))
+    _ -> Nothing
   where
     powInteger base exponent
       | exponent == 0 = Just 1
@@ -1570,16 +1585,19 @@ arithScalar
   :: (Integer -> Integer -> Integer)
   -> (Double -> Double -> Double)
   -> ConstScalar -> ConstScalar -> Maybe ConstScalar
-arithScalar intOp floatOp l r = case (l, r) of
-  (CSInt a, CSInt b) ->
-    let result = intOp a b
-    in if result >= phpIntMin && result <= phpIntMax
-         then Just (CSInt result)
-         else Just (CSFloat (floatOp (fromInteger a) (fromInteger b)))
-  (CSInt a, CSFloat b) -> Just (CSFloat (floatOp (fromInteger a) b))
-  (CSFloat a, CSInt b) -> Just (CSFloat (floatOp a (fromInteger b)))
-  (CSFloat a, CSFloat b) -> Just (CSFloat (floatOp a b))
-  _ -> Nothing
+arithScalar intOp floatOp l r = do
+  l' <- numericScalar l
+  r' <- numericScalar r
+  case (l', r') of
+    (CSInt a, CSInt b) ->
+      let result = intOp a b
+      in if result >= phpIntMin && result <= phpIntMax
+           then Just (CSInt result)
+           else Just (CSFloat (floatOp (fromInteger a) (fromInteger b)))
+    (CSInt a, CSFloat b) -> Just (CSFloat (floatOp (fromInteger a) b))
+    (CSFloat a, CSInt b) -> Just (CSFloat (floatOp a (fromInteger b)))
+    (CSFloat a, CSFloat b) -> Just (CSFloat (floatOp a b))
+    _ -> Nothing
 
 isNaNValue :: ConstScalar -> Bool
 isNaNValue (CSFloat d) = isNaN d
@@ -1619,6 +1637,8 @@ compareConstArrays a b
 
 compareConstArrayValue :: ConstScalar -> ConstScalar -> Maybe Ordering
 compareConstArrayValue l r
+  | CSString lString <- l, CSNull <- r = Just (compare lString BS.empty)
+  | CSNull <- l, CSString rString <- r = Just (compare BS.empty rString)
   | isBoolOrNull l || isBoolOrNull r = Just (compare (scalarTruthy l) (scalarTruthy r))
   | isNaNValue l || isNaNValue r = Nothing
   | otherwise = compareScalar l r
@@ -1674,6 +1694,27 @@ relationalScalar check l r
       CSBool _ -> True
       CSNull -> True
       _ -> False
+
+-- | PHP's spaceship follows the same coercive comparison rules as `<` and `>`.
+spaceshipScalar :: ConstScalar -> ConstScalar -> Maybe ConstScalar
+spaceshipScalar l r = fmap orderingToInt coercedOrdering
+  where
+    coercedOrdering
+      | CSArray _ <- l, CSArray _ <- r = compareScalar l r
+      | CSArray _ <- l = Nothing
+      | CSArray _ <- r = Nothing
+      | CSString lString <- l, CSNull <- r = Just (compare lString BS.empty)
+      | CSNull <- l, CSString rString <- r = Just (compare BS.empty rString)
+      | CSUnknownPath _ <- l, CSNull <- r = Just GT
+      | CSNull <- l, CSUnknownPath _ <- r = Just LT
+      | isBoolOrNull l || isBoolOrNull r = Just (compare (scalarTruthy l) (scalarTruthy r))
+      | isNaNValue l || isNaNValue r = Nothing
+      | otherwise = compareScalar l r
+    isBoolOrNull = \case
+      CSBool _ -> True
+      CSNull -> True
+      _ -> False
+    orderingToInt o = CSInt (case o of { LT -> -1; EQ -> 0; GT -> 1 })
 
 unknownAbsolutePathEqualsString :: BS.ByteString -> Maybe Bool
 unknownAbsolutePathEqualsString bytes
@@ -1848,18 +1889,24 @@ binaryScalar op l r = case op of
     _ -> arithScalar (+) (+) l r
   OpSub -> arithScalar (-) (-) l r
   OpMul -> arithScalar (*) (*) l r
-  OpDiv -> case (l, r) of
-    (CSInt a, CSInt b) | b /= 0 ->
-      if a `mod` b == 0
-        then Just (CSInt (a `div` b))
-        else Just (CSFloat (fromInteger a / fromInteger b))
-    (CSInt a, CSFloat b) | b /= 0 -> Just (CSFloat (fromInteger a / b))
-    (CSFloat a, CSInt b) | b /= 0 -> Just (CSFloat (a / fromInteger b))
-    (CSFloat a, CSFloat b) | b /= 0 -> Just (CSFloat (a / b))
-    _ -> Nothing
-  OpMod -> case (l, r) of
-    (CSInt a, CSInt b) | b /= 0 -> Just (CSInt (a `rem` b))
-    _ -> Nothing
+  OpDiv -> do
+    l' <- numericScalar l
+    r' <- numericScalar r
+    case (l', r') of
+      (CSInt a, CSInt b) | b /= 0 ->
+        if a `mod` b == 0
+          then Just (intScalar (a `div` b))
+          else Just (CSFloat (fromInteger a / fromInteger b))
+      (CSInt a, CSFloat b) | b /= 0 -> Just (CSFloat (fromInteger a / b))
+      (CSFloat a, CSInt b) | b /= 0 -> Just (CSFloat (a / fromInteger b))
+      (CSFloat a, CSFloat b) | b /= 0 -> Just (CSFloat (a / b))
+      _ -> Nothing
+  OpMod -> do
+    l' <- numericScalar l
+    r' <- numericScalar r
+    case (l', r') of
+      (CSInt a, CSInt b) | b /= 0 -> Just (CSInt (a `rem` b))
+      _ -> Nothing
   OpPow -> powScalar l r
   OpBitAnd -> bitwiseScalar (.&.) l r
   OpBitOr -> bitwiseScalar (.|.) l r
@@ -1882,7 +1929,7 @@ binaryScalar op l r = case op of
   OpLte -> relationalScalar (/= GT) l r
   OpGt -> relationalScalar (== GT) l r
   OpGte -> relationalScalar (/= LT) l r
-  OpSpaceship -> fmap (\o -> CSInt (case o of { LT -> -1; EQ -> 0; GT -> 1 })) (compareScalar l r)
+  OpSpaceship -> spaceshipScalar l r
   _ -> Nothing
 
 -- | PHP's truthiness for a compile-time expression, or 'Nothing' when the
