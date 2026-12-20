@@ -1130,7 +1130,7 @@ data ConstScalar
   | CSString !BS.ByteString
   | CSBool !Bool
   | CSNull
-  | CSUnknownAbsoluteDirectory
+  | CSUnknownAbsolutePath
   deriving (Eq, Show)
 
 data ArrayKey
@@ -1145,7 +1145,7 @@ scalarTruthy = \case
   CSString s -> not (BS.null s) && s /= BS.singleton 48
   CSBool b -> b
   CSNull -> False
-  CSUnknownAbsoluteDirectory -> True
+  CSUnknownAbsolutePath -> True
 
 literalScalar :: Literal a -> Maybe ConstScalar
 literalScalar = \case
@@ -1168,8 +1168,13 @@ literalStringBytes decoded raw =
 
 heredocBytes :: Text -> Bool -> Text -> BS.ByteString
 heredocBytes decoded isNowdoc rawBody
-  | isNowdoc = TE.encodeUtf8 decoded
-  | otherwise = decodeStringEscapes Nothing rawBody
+  | isNowdoc = TE.encodeUtf8 (stripTrailingCarriageReturn decoded)
+  | otherwise = decodeStringEscapes Nothing (stripTrailingCarriageReturn rawBody)
+
+stripTrailingCarriageReturn :: Text -> Text
+stripTrailingCarriageReturn text
+  | T.isSuffixOf "\r" text = T.init text
+  | otherwise = text
 
 stripBinaryPrefix :: Text -> Text
 stripBinaryPrefix text = case T.uncons text of
@@ -1258,11 +1263,14 @@ magicConstantScalar :: QualifiedName Span -> Maybe ConstScalar
 magicConstantScalar (QualifiedName sp NameUnqualified [name]) =
   case T.toLower name of
     "__line__" -> Just (CSInt (toInteger (posLine (spanStart sp))))
-    "__file__" -> Just (CSString (TE.encodeUtf8 (T.pack path)))
+    "__file__" ->
+      if isAbsolutePath path
+        then Just (CSString (TE.encodeUtf8 (T.pack path)))
+        else Just CSUnknownAbsolutePath
     "__dir__" ->
       if isAbsolutePath path
         then Just (CSString (TE.encodeUtf8 (T.pack (directoryOf path))))
-        else Just CSUnknownAbsoluteDirectory
+        else Just CSUnknownAbsolutePath
     _ -> Nothing
   where
     path = posFile (spanStart sp)
@@ -1381,9 +1389,9 @@ relationalScalar check l r
       Just (CSBool (check (compare lString BS.empty)))
   | CSNull <- l, CSString rString <- r =
       Just (CSBool (check (compare BS.empty rString)))
-  | CSUnknownAbsoluteDirectory <- l, CSNull <- r =
+  | CSUnknownAbsolutePath <- l, CSNull <- r =
       Just (CSBool (check GT))
-  | CSNull <- l, CSUnknownAbsoluteDirectory <- r =
+  | CSNull <- l, CSUnknownAbsolutePath <- r =
       Just (CSBool (check LT))
   | isBoolOrNull l || isBoolOrNull r =
       Just (CSBool (check (compare (scalarTruthy l) (scalarTruthy r))))
@@ -1395,10 +1403,49 @@ relationalScalar check l r
       CSNull -> True
       _ -> False
 
-unknownDirectoryEqualsString :: BS.ByteString -> Maybe Bool
-unknownDirectoryEqualsString bytes
+unknownAbsolutePathEqualsString :: BS.ByteString -> Maybe Bool
+unknownAbsolutePathEqualsString bytes
   | isAbsolutePath (BSC.unpack bytes) = Nothing
   | otherwise = Just False
+
+numericStringValue :: BS.ByteString -> Maybe Double
+numericStringValue bytes = do
+  let input = stripPhpWhitespace (BSC.unpack bytes)
+      (sign, afterSign) = case input of
+        ('-':rest) -> (-1, rest)
+        ('+':rest) -> (1, rest)
+        _ -> (1, input)
+      (integerDigits, afterInteger) = span isAsciiDigit afterSign
+      (fractionDigits, afterFraction) = case afterInteger of
+        ('.':rest) -> span isAsciiDigit rest
+        _ -> ("", afterInteger)
+  if null integerDigits && null fractionDigits
+    then Nothing
+    else do
+      let (exponentValue, remaining) = parseExponent afterFraction
+      if not (null remaining)
+        then Nothing
+        else
+          let integerValue = digitsToDouble integerDigits
+              fractionValue = digitsToDouble fractionDigits / (10 ** fromIntegral (length fractionDigits))
+              scale = 10 ** exponentValue
+          in Just (sign * (integerValue + fractionValue) * scale)
+  where
+    stripPhpWhitespace = reverse . dropWhile isPhpWhitespace . reverse . dropWhile isPhpWhitespace
+    isPhpWhitespace c = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+    isAsciiDigit c = c >= '0' && c <= '9'
+    digitsToDouble = foldl (\acc digit -> acc * 10 + fromIntegral (fromEnum digit - fromEnum '0')) 0
+    parseExponent remaining = case remaining of
+      (marker:rest) | marker == 'e' || marker == 'E' ->
+        let (exponentSign, digitsInput) = case rest of
+              ('-':more) -> (-1, more)
+              ('+':more) -> (1, more)
+              _ -> (1, rest)
+            (digits, afterDigits) = span isAsciiDigit digitsInput
+        in if null digits
+             then (0, remaining)
+             else (fromIntegral exponentSign * digitsToDouble digits, afterDigits)
+      _ -> (0, remaining)
 
 -- | Equality for scalar constants, only where PHP's comparison is unambiguous.
 eqScalar :: ConstScalar -> ConstScalar -> Maybe Bool
@@ -1409,19 +1456,23 @@ eqScalar l r = case (l, r) of
   (CSFloat a, CSInt b) -> Just (a == fromInteger b)
   (CSBool a, CSBool b) -> Just (a == b)
   (CSNull, CSNull) -> Just True
-  (CSString a, CSString b) | a == b -> Just True
-  (CSUnknownAbsoluteDirectory, CSString b) -> unknownDirectoryEqualsString b
-  (CSString b, CSUnknownAbsoluteDirectory) -> unknownDirectoryEqualsString b
-  (CSUnknownAbsoluteDirectory, CSNull) -> Just False
-  (CSNull, CSUnknownAbsoluteDirectory) -> Just False
-  (CSUnknownAbsoluteDirectory, CSBool b) -> Just b
-  (CSBool b, CSUnknownAbsoluteDirectory) -> Just b
+  (CSString a, CSString b)
+    | a == b -> Just True
+    | otherwise -> case (numericStringValue a, numericStringValue b) of
+        (Just x, Just y) -> Just (x == y)
+        _ -> Just False
+  (CSUnknownAbsolutePath, CSString b) -> unknownAbsolutePathEqualsString b
+  (CSString b, CSUnknownAbsolutePath) -> unknownAbsolutePathEqualsString b
+  (CSUnknownAbsolutePath, CSNull) -> Just False
+  (CSNull, CSUnknownAbsolutePath) -> Just False
+  (CSUnknownAbsolutePath, CSBool b) -> Just b
+  (CSBool b, CSUnknownAbsolutePath) -> Just b
   _ -> Nothing
 
 identicalScalar :: ConstScalar -> ConstScalar -> Maybe Bool
-identicalScalar CSUnknownAbsoluteDirectory CSUnknownAbsoluteDirectory = Just True
-identicalScalar CSUnknownAbsoluteDirectory (CSString b) = unknownDirectoryEqualsString b
-identicalScalar (CSString b) CSUnknownAbsoluteDirectory = unknownDirectoryEqualsString b
+identicalScalar CSUnknownAbsolutePath CSUnknownAbsolutePath = Just True
+identicalScalar CSUnknownAbsolutePath (CSString b) = unknownAbsolutePathEqualsString b
+identicalScalar (CSString b) CSUnknownAbsolutePath = unknownAbsolutePathEqualsString b
 identicalScalar l r = Just (l == r)
 
 binaryScalar :: BinOp -> ConstScalar -> ConstScalar -> Maybe ConstScalar
