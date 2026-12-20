@@ -72,12 +72,19 @@ import Language.PHP.Parser.Internal
 -- checked. Callers that already deferred (parameter, property and constant
 -- initializers) validate the whole initializer themselves.
 parseExpr :: Parser (Expr Span)
-parseExpr = do
+parseExpr = peExpr <$> parseGroupedExprDeferred
+
+-- | Parse a grouped expression whose result is used as a statement target
+-- (@unset@, @foreach@) with the same deferral as 'parseExpr': nested parameter
+-- defaults and member initializers are validated after pruning folded constant
+-- branches.
+parseGroupedExprDeferred :: Parser ParsedExpr
+parseGroupedExprDeferred = do
   deferred <- paramDefaultCheckSuppressed
-  expr <- withSuppressedParamDefaultCheck (peExpr <$> parseGroupedExpr)
-  when (not deferred && hasDeferredClosureProblem expr) $
+  parsed <- withSuppressedParamDefaultCheck parseGroupedExpr
+  when (not deferred && hasDeferredClosureProblem (peExpr parsed)) $
     modifierError "Closures in constant expressions must be static"
-  pure expr
+  pure parsed
 
 parseGroupedExpr :: Parser ParsedExpr
 parseGroupedExpr = parseGroupedExprWithGrammar Grammar
@@ -385,7 +392,7 @@ parseLabel = withSpan $ M.try $ do
 parseUnset :: Parser (Stmt Span)
 parseUnset = withSpan $ do
   keyword_ "unset"
-  targets <- parens (parseGroupedExpr `M.sepEndBy1` comma)
+  targets <- parens (parseGroupedExprDeferred `M.sepEndBy1` comma)
   unless (all isWritableGrouped targets) $
     fail "Cannot unset a non-writable expression"
   when (any (isThisVar . peExpr) targets) $
@@ -608,21 +615,21 @@ parseForeach = withSpan $ do
   hasLeadingRef <- (True <$ symbol "&") <|> pure False
   (mKey, val, byRef) <- if hasLeadingRef
     then do
-      v <- parseGroupedExpr
+      v <- parseGroupedExprDeferred
       pure (Nothing, v, True)
     else do
-      mListVal <- optional (M.try (parseListTargetWith parseGroupedExpr <* M.notFollowedBy (symbol "=>")))
+      mListVal <- optional (M.try (parseListTargetWith parseGroupedExprDeferred <* M.notFollowedBy (symbol "=>")))
       case mListVal of
         Just listVal -> pure (Nothing, ParsedExpr Bare listVal, False)
         Nothing -> do
-          kOrV <- parseGroupedExpr
+          kOrV <- parseGroupedExprDeferred
           isArrow <- (True <$ symbol "=>") <|> pure False
           if isArrow
             then do
               byRef <- (True <$ symbol "&") <|> pure False
               v <- if byRef
-                then parseGroupedExpr
-                else (ParsedExpr Bare <$> parseListTargetWith parseGroupedExpr) <|> parseGroupedExpr
+                then parseGroupedExprDeferred
+                else (ParsedExpr Bare <$> parseListTargetWith parseGroupedExprDeferred) <|> parseGroupedExprDeferred
               pure (Just kOrV, v, byRef)
             else pure (Nothing, kOrV, False)
   let mKeyExpr = peExpr <$> mKey
@@ -1137,12 +1144,13 @@ data ConstScalar
   | CSBool !Bool
   | CSNull
   | CSUnknownPath !UnknownPath
+  | CSArray ![(ArrayKey, ConstScalar)]
   deriving (Eq, Show)
 
 data ArrayKey
   = ArrayKeyInt !Integer
   | ArrayKeyString !BS.ByteString
-  deriving (Eq)
+  deriving (Eq, Show)
 
 scalarTruthy :: ConstScalar -> Bool
 scalarTruthy = \case
@@ -1152,6 +1160,7 @@ scalarTruthy = \case
   CSBool b -> b
   CSNull -> False
   CSUnknownPath _ -> True
+  CSArray entries -> not (null entries)
 
 literalScalar :: Literal a -> Maybe ConstScalar
 literalScalar = \case
@@ -1279,6 +1288,7 @@ constScalar :: Expr Span -> Maybe ConstScalar
 constScalar = \case
   ExprLit _ lit -> literalScalar lit
   ExprConstFetch _ qn -> magicConstantScalar qn
+  ExprArray _ items -> CSArray <$> constArrayFromItems items
   ExprUnary _ OpBoolNot e -> CSBool . not <$> constTruthy e
   ExprUnary _ op e -> constScalar e >>= unaryScalar op
   ExprBinary _ op left right -> do
@@ -1326,9 +1336,16 @@ constOffset base indexExpr = do
     ExprArray _ items -> do
       key <- arrayKeyFromScalar indexValue
       arrayElementAt key items >>= constScalar
-    _ -> case indexValue of
-      CSInt value -> constScalar base >>= \baseScalar -> stringOffset baseScalar value
-      _ -> Nothing
+    _ -> do
+      baseValue <- constScalar base
+      case baseValue of
+        CSArray entries -> do
+          key <- arrayKeyFromScalar indexValue
+          lookup key entries
+        CSString bytes -> case indexValue of
+          CSInt value -> stringOffset (CSString bytes) value
+          _ -> Nothing
+        _ -> Nothing
   where
     arrayElementAt wanted items = do
       entries <- collectEntries 0 [] items
@@ -1350,6 +1367,41 @@ constOffset base indexExpr = do
       | index >= 0 && index < toInteger (BS.length bytes) =
           Just (CSString (BS.singleton (BS.index bytes (fromInteger index))))
     stringOffset _ _ = Nothing
+
+-- | Constant array entries in order, with later keys winning and spreads
+-- unpacked as PHP does, for compile-time folding of array comparisons, union
+-- and offsets.
+constArrayFromItems :: [ArrayItem Span] -> Maybe [(ArrayKey, ConstScalar)]
+constArrayFromItems = go 0 []
+  where
+    go _ entries [] = Just entries
+    go nextIndex entries (item : rest) = case item of
+      ArrayItemEmpty _ -> Nothing
+      ArrayItem _ _ value True _ -> do
+        spreadEntries <- constScalar value >>= \case
+          CSArray es -> Just es
+          _ -> Nothing
+        let step (index, acc) (key, val) = case key of
+              ArrayKeyInt _ -> (index + 1, setEntry (ArrayKeyInt index) val acc)
+              ArrayKeyString _ -> (index, setEntry key val acc)
+            (nextIndex', entries') = foldl step (nextIndex, entries) spreadEntries
+        go nextIndex' entries' rest
+      ArrayItem _ _ _ False True -> Nothing
+      ArrayItem _ (Just keyExpr) value False False -> do
+        keyScalar <- constScalar keyExpr
+        key <- arrayKeyFromScalar keyScalar
+        v <- constScalar value
+        let nextIndex' = case key of
+              ArrayKeyInt n -> max nextIndex (n + 1)
+              ArrayKeyString _ -> nextIndex
+        go nextIndex' (setEntry key v entries) rest
+      ArrayItem _ Nothing value False False -> do
+        v <- constScalar value
+        go (nextIndex + 1) (setEntry (ArrayKeyInt nextIndex) v entries) rest
+    setEntry key value entries
+      | any ((== key) . fst) entries =
+          map (\(k, v) -> if k == key then (k, value) else (k, v)) entries
+      | otherwise = entries ++ [(key, value)]
 
 arrayKeyFromScalar :: ConstScalar -> Maybe ArrayKey
 arrayKeyFromScalar = \case
@@ -1427,6 +1479,8 @@ compareNumericStrings a b =
 relationalScalar
   :: (Ordering -> Bool) -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 relationalScalar check l r
+  | CSArray _ <- l = Nothing
+  | CSArray _ <- r = Nothing
   | CSString lString <- l, CSNull <- r =
       Just (CSBool (check (compare lString BS.empty)))
   | CSNull <- l, CSString rString <- r =
@@ -1536,6 +1590,9 @@ compareFiniteFloats x y
 
 -- | Equality for scalar constants, only where PHP's comparison is unambiguous.
 eqScalar :: ConstScalar -> ConstScalar -> Maybe Bool
+eqScalar (CSArray a) (CSArray b) = eqConstArrays a b
+eqScalar (CSArray _) _ = Nothing
+eqScalar _ (CSArray _) = Nothing
 eqScalar l r = case (l, r) of
   (CSInt a, CSInt b) -> Just (a == b)
   (CSFloat a, CSFloat b) -> Just (a == b)
@@ -1564,11 +1621,47 @@ identicalScalar :: ConstScalar -> ConstScalar -> Maybe Bool
 identicalScalar (CSUnknownPath a) (CSUnknownPath b) = Just (a == b)
 identicalScalar (CSUnknownPath _) (CSString b) = unknownAbsolutePathEqualsString b
 identicalScalar (CSString b) (CSUnknownPath _) = unknownAbsolutePathEqualsString b
+identicalScalar (CSArray a) (CSArray b) = identicalConstArrays a b
+identicalScalar (CSArray _) _ = Just False
+identicalScalar _ (CSArray _) = Just False
 identicalScalar l r = Just (l == r)
+
+-- | PHP's loose array equality: the same key/value pairs in any order.
+eqConstArrays
+  :: [(ArrayKey, ConstScalar)] -> [(ArrayKey, ConstScalar)] -> Maybe Bool
+eqConstArrays a b
+  | length a /= length b = Just False
+  | otherwise = go a
+  where
+    go [] = Just True
+    go ((key, value) : rest) = case lookup key b of
+      Nothing -> Just False
+      Just otherValue -> do
+        sameValue <- eqScalar value otherValue
+        if sameValue then go rest else Just False
+
+-- | PHP's strict array identity: the same key/value pairs in the same order,
+-- with values identical by type and value.
+identicalConstArrays
+  :: [(ArrayKey, ConstScalar)] -> [(ArrayKey, ConstScalar)] -> Maybe Bool
+identicalConstArrays a b
+  | length a /= length b = Just False
+  | otherwise = go a b
+  where
+    go [] [] = Just True
+    go ((keyA, valueA) : restA) ((keyB, valueB) : restB)
+      | keyA /= keyB = Just False
+      | otherwise = do
+          sameValue <- identicalScalar valueA valueB
+          if sameValue then go restA restB else Just False
+    go _ _ = Just False
 
 binaryScalar :: BinOp -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 binaryScalar op l r = case op of
-  OpAdd -> arithScalar (+) (+) l r
+  OpAdd -> case (l, r) of
+    (CSArray a, CSArray b) ->
+      Just (CSArray (a ++ filter (\(key, _) -> not (any ((== key) . fst) a)) b))
+    _ -> arithScalar (+) (+) l r
   OpSub -> arithScalar (-) (-) l r
   OpMul -> arithScalar (*) (*) l r
   OpDiv -> case (l, r) of
@@ -1609,6 +1702,8 @@ constTruthy expr = case constScalar expr of
   Just value -> Just (scalarTruthy value)
   Nothing -> case expr of
     ExprArray _ items -> arrayTruthy items
+    ExprClassConstFetch _ (ClassTargetName _) constName
+      | isClassNameConstant constName -> Just True
     _ -> Nothing
 
 -- | PHP's array truthiness: an array is truthy when at least one element
@@ -1708,7 +1803,15 @@ constIsNull expr = case constScalar expr of
   Just _ -> Just False
   Nothing -> case expr of
     ExprArray _ _ -> Just False
+    ExprClassConstFetch _ (ClassTargetName _) constName
+      | isClassNameConstant constName -> Just False
     _ -> Nothing
+
+-- | Whether a static class constant fetch names @::class@, which is always a
+-- non-empty class-name string at compile time.
+isClassNameConstant :: ClassConstName a -> Bool
+isClassNameConstant (ConstNameIdent (Ident _ name)) = T.toLower name == "class"
+isClassNameConstant _ = False
 
 -- | Top-level constant declaration statement.
 -- Unlike class member constants, global constants forbid visibility modifiers,
