@@ -19,6 +19,7 @@ module Language.PHP.Parser.Statement
 
 import Control.Applicative ((<|>), optional)
 import Control.Monad (void, when, unless)
+import Data.Char (digitToInt, isHexDigit)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -1073,7 +1074,7 @@ containsNew = maybe False getAny . queryExpr (\case
 -- @static@ form ("Closures in constant expressions must be static"). A static
 -- closure answers @Just (Any False)@, so its body (a separate scope) is left
 -- unvisited, exactly as 'containsNew' treats it.
-containsNonStaticClosure :: Expr a -> Bool
+containsNonStaticClosure :: Expr Span -> Bool
 containsNonStaticClosure = maybe False getAny . queryExpr (\case
   ExprClosure _ _ _ isStatic _ _ _ _ -> Just (Any (not isStatic))
   ExprArrowFunction {}               -> Just (Any False)
@@ -1084,7 +1085,7 @@ containsNonStaticClosure = maybe False getAny . queryExpr (\case
 -- expression. PHP folds literal operands of short-circuit operators,
 -- ternaries and null-coalescing before it rejects non-static closures in the
 -- surviving expression, so @false && function () {}@ is valid PHP.
-pruneFoldedConstantBranches :: Expr a -> Expr a
+pruneFoldedConstantBranches :: Expr Span -> Expr Span
 pruneFoldedConstantBranches = transformExpr prune
   where
     prune expr = case expr of
@@ -1150,16 +1151,98 @@ literalScalar = \case
   LitNull _ -> Just CSNull
   LitInt _ n _ -> Just (intScalar n)
   LitFloat _ d _ -> Just (CSFloat d)
-  LitString _ s _ -> Just (CSString (TE.encodeUtf8 s))
-  LitHeredoc _ _ content _ _ -> Just (CSString (TE.encodeUtf8 content))
+  LitString _ s raw -> Just (CSString (literalStringBytes s raw))
+  LitHeredoc _ _ content isNowdoc rawBody -> Just (CSString (heredocBytes content isNowdoc rawBody))
   LitInterpolated {} -> Nothing
   LitHeredocInterpolated {} -> Nothing
 
+-- | Convert a PHP string literal to the bytes PHP uses for folding.
+literalStringBytes :: Text -> Text -> BS.ByteString
+literalStringBytes decoded raw =
+  case T.uncons (stripBinaryPrefix raw) of
+    Just ('\'', _) -> TE.encodeUtf8 decoded
+    Just ('"', quoteContent) -> decodeStringEscapes (Just '"') (T.init quoteContent)
+    _ -> TE.encodeUtf8 decoded
+
+heredocBytes :: Text -> Bool -> Text -> BS.ByteString
+heredocBytes decoded isNowdoc rawBody
+  | isNowdoc = TE.encodeUtf8 decoded
+  | otherwise = decodeStringEscapes Nothing rawBody
+
+stripBinaryPrefix :: Text -> Text
+stripBinaryPrefix text = case T.uncons text of
+  Just (c, rest) | c == 'b' || c == 'B' -> rest
+  _ -> text
+
+-- | Decode PHP escape sequences to bytes rather than Unicode characters.
+decodeStringEscapes :: Maybe Char -> Text -> BS.ByteString
+decodeStringEscapes quote = BS.concat . go
+  where
+    go input = case T.uncons input of
+      Nothing -> []
+      Just ('\\', rest) ->
+        let (body, remaining) = takeEscapeBody rest
+        in decodeEscapeBody body : go remaining
+      Just (c, rest) -> TE.encodeUtf8 (T.singleton c) : go rest
+
+    takeEscapeBody input = case T.uncons input of
+      Nothing -> (T.empty, T.empty)
+      Just (c, rest)
+        | isOctalDigit c ->
+            let digits = T.take 2 (T.takeWhile isOctalDigit rest)
+            in (T.cons c digits, T.drop (T.length digits) rest)
+        | c == 'x' ->
+            let digits = T.take 2 (T.takeWhile isHexDigit rest)
+            in (T.cons c digits, T.drop (T.length digits) rest)
+        | c == 'u' && T.isPrefixOf "{" rest ->
+            let (digits, closing) = T.breakOn "}" (T.drop 1 rest)
+            in if T.null closing
+                 then (T.singleton c, rest)
+                 else ("u{" <> digits <> "}", T.drop 1 closing)
+        | otherwise -> (T.singleton c, rest)
+
+    decodeEscapeBody body = case body of
+      "n" -> BS.singleton 10
+      "r" -> BS.singleton 13
+      "t" -> BS.singleton 9
+      "v" -> BS.singleton 11
+      "e" -> BS.singleton 27
+      "f" -> BS.singleton 12
+      "\\" -> BS.singleton 92
+      "$" -> BS.singleton 36
+      _ | Just quoteChar <- quote, body == T.singleton quoteChar ->
+            BS.singleton (fromIntegral (fromEnum quoteChar))
+        | Just value <- bracedUnicodeValue body -> TE.encodeUtf8 (T.singleton (toEnum value))
+        | not (T.null body) && T.all isOctalDigit body ->
+            BS.singleton (fromIntegral (numericEscape 8 body `mod` 256))
+        | T.length body >= 2 && T.head body == 'x' && T.all isHexDigit (T.tail body) ->
+            BS.singleton (fromIntegral (numericEscape 16 (T.tail body) `mod` 256))
+        | otherwise -> TE.encodeUtf8 ("\\" <> body)
+
+    bracedUnicodeValue body
+      | T.length body >= 4
+      , T.take 2 body == "u{"
+      , T.last body == '}' = unicodeCodepoint (T.drop 2 (T.init body))
+      | otherwise = Nothing
+
+    unicodeCodepoint digits
+      | T.null digits || T.length digits > 6 || not (T.all isHexDigit digits) = Nothing
+      | value > 0x10FFFF = Nothing
+      | otherwise = Just value
+      where
+        value = T.foldl' (\acc digit -> acc * 16 + digitToInt digit) 0 digits
+
+    numericEscape base digits =
+      T.foldl' (\acc digit -> acc * base + digitToInt digit) 0 digits
+
+    isOctalDigit c = c >= '0' && c <= '7'
+
 -- | Fold compile-time scalar operators conservatively. Mixed types and
 -- operations whose PHP result is not obvious are left unfolded.
-constScalar :: Expr a -> Maybe ConstScalar
+constScalar :: Expr Span -> Maybe ConstScalar
 constScalar = \case
   ExprLit _ lit -> literalScalar lit
+  ExprConstFetch sp qn -> magicConstantScalar sp qn
   ExprUnary _ OpBoolNot e -> CSBool . not <$> constTruthy e
   ExprUnary _ op e -> constScalar e >>= unaryScalar op
   ExprBinary _ op left right -> do
@@ -1169,8 +1252,25 @@ constScalar = \case
   ExprArrayAccess _ base (Just indexExpr) -> constOffset base indexExpr
   _ -> Nothing
 
+magicConstantScalar :: Span -> QualifiedName Span -> Maybe ConstScalar
+magicConstantScalar sp (QualifiedName _ NameUnqualified [name]) =
+  case T.toLower name of
+    "__line__" -> Just (CSInt (toInteger (posLine (spanStart sp))))
+    "__file__" -> Just (CSString (TE.encodeUtf8 (T.pack path)))
+    "__dir__" -> Just (CSString (TE.encodeUtf8 (T.pack (directoryOf path))))
+    _ -> Nothing
+  where
+    path = posFile (spanStart sp)
+magicConstantScalar _ _ = Nothing
+
+directoryOf :: FilePath -> FilePath
+directoryOf path =
+  case break (\c -> c == '/' || c == '\\') (reverse path) of
+    (_, "") -> "."
+    (_, _ : remainder) -> if null remainder then "/" else reverse remainder
+
 -- | Fold a constant array or string offset (`[false][0]`, `"0"[0]`).
-constOffset :: Expr a -> Expr a -> Maybe ConstScalar
+constOffset :: Expr Span -> Expr Span -> Maybe ConstScalar
 constOffset base indexExpr = do
   indexValue <- constScalar indexExpr
   case base of
@@ -1265,8 +1365,15 @@ compareScalar _ _ = Nothing
 relationalScalar
   :: (Ordering -> Bool) -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 relationalScalar check l r
+  | isBoolOrNull l || isBoolOrNull r =
+      Just (CSBool (check (compare (scalarTruthy l) (scalarTruthy r))))
   | isNaNValue l || isNaNValue r = Just (CSBool False)
   | otherwise = CSBool . check <$> compareScalar l r
+  where
+    isBoolOrNull = \case
+      CSBool _ -> True
+      CSNull -> True
+      _ -> False
 
 -- | Equality for scalar constants, only where PHP's comparison is unambiguous.
 eqScalar :: ConstScalar -> ConstScalar -> Maybe Bool
@@ -1318,7 +1425,7 @@ binaryScalar op l r = case op of
 
 -- | PHP's truthiness for a compile-time expression, or 'Nothing' when the
 -- value is not a compile-time constant.
-constTruthy :: Expr a -> Maybe Bool
+constTruthy :: Expr Span -> Maybe Bool
 constTruthy expr = case constScalar expr of
   Just value -> Just (scalarTruthy value)
   Nothing -> case expr of
@@ -1351,7 +1458,7 @@ arrayTruthy = go False
 -- constant initializer still holds a non-static closure. Member checks for
 -- declarations parsed while a constant-expression initializer is being read
 -- are deferred until the enclosing expression has been pruned.
-hasDeferredMemberClosure :: Expr a -> Bool
+hasDeferredMemberClosure :: Expr Span -> Bool
 hasDeferredMemberClosure expr =
   any anonClassMemberClosure (allExprs pruned)
     || any stmtListHasClosure (statementLists pruned)
@@ -1394,7 +1501,7 @@ hasDeferredMemberClosure expr =
 -- | Whether a surviving constant-expression initializer holds a deferred
 -- closure diagnostic: a nested parameter default with a non-static closure,
 -- or a class-like declaration whose member initializer has one.
-hasDeferredClosureProblem :: Expr a -> Bool
+hasDeferredClosureProblem :: Expr Span -> Bool
 hasDeferredClosureProblem expr =
   any nestedDefaultHasClosure (allParamsExpr pruned)
     || hasDeferredMemberClosure pruned
@@ -1405,7 +1512,7 @@ hasDeferredClosureProblem expr =
 -- | Diagnose a non-static closure in a parameter default. Folded constant
 -- branches are pruned first; nested defaults and deferred member checks are
 -- traversed once over the surviving expression.
-paramDefaultProblem :: Expr a -> Maybe String
+paramDefaultProblem :: Expr Span -> Maybe String
 paramDefaultProblem expr
   | containsNonStaticClosure pruned = Just message
   | hasDeferredClosureProblem pruned = Just message
@@ -1416,7 +1523,7 @@ paramDefaultProblem expr
 
 -- | Whether a constant expression is @null@; 'Nothing' when it is not a
 -- compile-time constant.
-constIsNull :: Expr a -> Maybe Bool
+constIsNull :: Expr Span -> Maybe Bool
 constIsNull expr = case constScalar expr of
   Just CSNull -> Just True
   Just _ -> Just False
