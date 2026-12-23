@@ -17,6 +17,7 @@ module Language.PHP.Fold
   , allVariables
     -- * Transformations (Bottom-up and Top-down)
   , transformExpr
+  , transformExprChildren
   , transformStmt
   ) where
 
@@ -51,211 +52,217 @@ mapAnnotation = fmap
 -- commands ('LitInterpolated', 'LitHeredocInterpolated', 'ExprShellExec') are
 -- recursively rewritten.
 transformExpr :: (Expr a -> Expr a) -> Expr a -> Expr a
-transformExpr f = f . \case
+transformExpr f = f . transformExprChildren (transformExpr f)
+
+-- | Transform the direct subexpressions of a node by applying @f@ to each of
+-- them, without applying @f@ to the node itself. Used by context-aware
+-- traversals that change scope before descending into nested declarations.
+transformExprChildren :: (Expr a -> Expr a) -> Expr a -> Expr a
+transformExprChildren f = \case
   ExprVar a v -> case v of
-    DynamicVar va e -> ExprVar a (DynamicVar va (transformExpr f e))
+    DynamicVar va e -> ExprVar a (DynamicVar va (f e))
     SimpleVar {} -> ExprVar a v
   ExprLit a l -> case l of
     LitInterpolated la parts ->
-      ExprLit a (LitInterpolated la (map (transformStringPart f) parts))
+      ExprLit a (LitInterpolated la (map (transformStringPartWith f) parts))
     LitHeredocInterpolated la tag parts ->
-      ExprLit a (LitHeredocInterpolated la tag (map (transformStringPart f) parts))
+      ExprLit a (LitHeredocInterpolated la tag (map (transformStringPartWith f) parts))
     _ -> ExprLit a l
-  ExprBinary a op e1 e2 -> ExprBinary a op (transformExpr f e1) (transformExpr f e2)
-  ExprUnary a op e -> ExprUnary a op (transformExpr f e)
-  ExprAssign a mOp e1 e2 -> ExprAssign a mOp (transformExpr f e1) (transformExpr f e2)
-  ExprAssignRef a e1 e2 -> ExprAssignRef a (transformExpr f e1) (transformExpr f e2)
+  ExprBinary a op e1 e2 -> ExprBinary a op (f e1) (f e2)
+  ExprUnary a op e -> ExprUnary a op (f e)
+  ExprAssign a mOp e1 e2 -> ExprAssign a mOp (f e1) (f e2)
+  ExprAssignRef a e1 e2 -> ExprAssignRef a (f e1) (f e2)
   ExprTernary a cond tExpr fExpr ->
-    ExprTernary a (transformExpr f cond) (fmap (transformExpr f) tExpr) (transformExpr f fExpr)
-  ExprNullCoalesce a e1 e2 -> ExprNullCoalesce a (transformExpr f e1) (transformExpr f e2)
+    ExprTernary a (f cond) (fmap (f) tExpr) (f fExpr)
+  ExprNullCoalesce a e1 e2 -> ExprNullCoalesce a (f e1) (f e2)
   ExprClone a e mWith ->
-    ExprClone a (transformExpr f e) (fmap (transformExpr f) mWith)
+    ExprClone a (f e) (fmap (f) mWith)
   ExprNew a target args ->
     let target' = case target of
-          ClassTargetExpr e -> ClassTargetExpr (transformExpr f e)
+          ClassTargetExpr e -> ClassTargetExpr (f e)
           t -> t
-        args' = map (transformArg f) args
+        args' = map (transformArgWith f) args
     in ExprNew a target' args'
   ExprNewAnonClass a attrs modif args ext impl members ->
-    let attrs' = map (transformAttributeGroup f) attrs
-        args' = map (transformArg f) args
-        members' = map (transformClassMember f) members
+    let attrs' = map (transformAttributeGroupWith f) attrs
+        args' = map (transformArgWith f) args
+        members' = map (transformClassMemberWith f) members
     in ExprNewAnonClass a attrs' modif args' ext impl members'
   ExprCall a fn args ->
-    let fn' = transformExpr f fn
+    let fn' = f fn
         args' = case args of
-          ArgsList as -> ArgsList (map (transformArg f) as)
+          ArgsList as -> ArgsList (map (transformArgWith f) as)
           FirstClassCallable -> FirstClassCallable
     in ExprCall a fn' args'
   ExprMethodCall a obj member args ->
-    let obj' = transformExpr f obj
+    let obj' = f obj
         member' = case member of
-          MemberExpr e -> MemberExpr (transformExpr f e)
+          MemberExpr e -> MemberExpr (f e)
           m -> m
         args' = case args of
-          ArgsList as -> ArgsList (map (transformArg f) as)
+          ArgsList as -> ArgsList (map (transformArgWith f) as)
           FirstClassCallable -> FirstClassCallable
     in ExprMethodCall a obj' member' args'
   ExprNullsafeMethodCall a obj member args ->
-    let obj' = transformExpr f obj
+    let obj' = f obj
         member' = case member of
-          MemberExpr e -> MemberExpr (transformExpr f e)
+          MemberExpr e -> MemberExpr (f e)
           m -> m
         args' = case args of
-          ArgsList as -> ArgsList (map (\arg -> arg { argExpr = transformExpr f (argExpr arg) }) as)
+          ArgsList as -> ArgsList (map (\arg -> arg { argExpr = f (argExpr arg) }) as)
           FirstClassCallable -> FirstClassCallable
     in ExprNullsafeMethodCall a obj' member' args'
   ExprPropertyFetch a obj member ->
-    let obj' = transformExpr f obj
+    let obj' = f obj
         member' = case member of
-          MemberExpr e -> MemberExpr (transformExpr f e)
+          MemberExpr e -> MemberExpr (f e)
           m -> m
     in ExprPropertyFetch a obj' member'
   ExprNullsafePropertyFetch a obj member ->
-    let obj' = transformExpr f obj
+    let obj' = f obj
         member' = case member of
-          MemberExpr e -> MemberExpr (transformExpr f e)
+          MemberExpr e -> MemberExpr (f e)
           m -> m
     in ExprNullsafePropertyFetch a obj' member'
   ExprStaticCall a target member args ->
     let target' = case target of
-          ClassTargetExpr e -> ClassTargetExpr (transformExpr f e)
+          ClassTargetExpr e -> ClassTargetExpr (f e)
           t -> t
         member' = case member of
-          MemberExpr e -> MemberExpr (transformExpr f e)
+          MemberExpr e -> MemberExpr (f e)
           m -> m
         args' = case args of
-          ArgsList as -> ArgsList (map (transformArg f) as)
+          ArgsList as -> ArgsList (map (transformArgWith f) as)
           FirstClassCallable -> FirstClassCallable
     in ExprStaticCall a target' member' args'
   ExprStaticPropertyFetch a target var ->
     let target' = case target of
-          ClassTargetExpr e -> ClassTargetExpr (transformExpr f e)
+          ClassTargetExpr e -> ClassTargetExpr (f e)
           t -> t
     in ExprStaticPropertyFetch a target' var
   ExprDynamicStaticPropertyFetch a target nameExpr ->
     let target' = case target of
-          ClassTargetExpr e -> ClassTargetExpr (transformExpr f e)
+          ClassTargetExpr e -> ClassTargetExpr (f e)
           t -> t
-    in ExprDynamicStaticPropertyFetch a target' (transformExpr f nameExpr)
+    in ExprDynamicStaticPropertyFetch a target' (f nameExpr)
   ExprClassConstFetch a target constName ->
     let target' = case target of
-          ClassTargetExpr e -> ClassTargetExpr (transformExpr f e)
+          ClassTargetExpr e -> ClassTargetExpr (f e)
           t -> t
         constName' = case constName of
-          ConstNameDynamic e -> ConstNameDynamic (transformExpr f e)
+          ConstNameDynamic e -> ConstNameDynamic (f e)
           c -> c
     in ExprClassConstFetch a target' constName'
   ExprArray a items ->
-    let items' = map (transformArrayItem f) items
+    let items' = map (transformArrayItemWith f) items
     in ExprArray a items'
   ExprList a items ->
-    let items' = map (transformArrayItem f) items
+    let items' = map (transformArrayItemWith f) items
     in ExprList a items'
   ExprArrayAccess a arr mIdx ->
-    ExprArrayAccess a (transformExpr f arr) (fmap (transformExpr f) mIdx)
+    ExprArrayAccess a (f arr) (fmap (f) mIdx)
   ExprMatch a subject arms ->
-    let subject' = transformExpr f subject
+    let subject' = f subject
         arms' = map (\case
-          MatchArm ann conds res -> MatchArm ann (map (transformExpr f) conds) (transformExpr f res)
-          MatchDefault ann res -> MatchDefault ann (transformExpr f res)) arms
+          MatchArm ann conds res -> MatchArm ann (map (f) conds) (f res)
+          MatchDefault ann res -> MatchDefault ann (f res)) arms
     in ExprMatch a subject' arms'
   ExprClosure a attrs byRef isStatic params uses retType stmts ->
-    let attrs' = map (transformAttributeGroup f) attrs
-        params' = map (transformParam f) params
+    let attrs' = map (transformAttributeGroupWith f) attrs
+        params' = map (transformParamWith f) params
         uses' = map (\(vn@(VarName va _), r) ->
           case f (ExprVar va (SimpleVar va vn)) of
             ExprVar _ (SimpleVar _ newVn) -> (newVn, r)
             _                             -> (vn, r)) uses
-        stmts' = map (transformStmt f) stmts
+        stmts' = map (transformStmtWith f) stmts
     in ExprClosure a attrs' byRef isStatic params' uses' retType stmts'
   ExprArrowFunction a attrs byRef isStatic params retType expr ->
-    let attrs' = map (transformAttributeGroup f) attrs
-        params' = map (transformParam f) params
-    in ExprArrowFunction a attrs' byRef isStatic params' retType (transformExpr f expr)
+    let attrs' = map (transformAttributeGroupWith f) attrs
+        params' = map (transformParamWith f) params
+    in ExprArrowFunction a attrs' byRef isStatic params' retType (f expr)
   ExprYield a mK mV ->
-    ExprYield a (fmap (transformExpr f) mK) (fmap (transformExpr f) mV)
-  ExprYieldFrom a e -> ExprYieldFrom a (transformExpr f e)
-  ExprCast a cast e -> ExprCast a cast (transformExpr f e)
-  ExprIsset a es -> ExprIsset a (map (transformExpr f) es)
-  ExprEmpty a e -> ExprEmpty a (transformExpr f e)
-  ExprEval a e -> ExprEval a (transformExpr f e)
-  ExprInclude a inc e -> ExprInclude a inc (transformExpr f e)
-  ExprPrint a e -> ExprPrint a (transformExpr f e)
-  ExprShellExec a parts -> ExprShellExec a (map (transformStringPart f) parts)
-  ExprExit a kind mStatus -> ExprExit a kind (fmap (transformExpr f) mStatus)
-  ExprThrow a e -> ExprThrow a (transformExpr f e)
+    ExprYield a (fmap (f) mK) (fmap (f) mV)
+  ExprYieldFrom a e -> ExprYieldFrom a (f e)
+  ExprCast a cast e -> ExprCast a cast (f e)
+  ExprIsset a es -> ExprIsset a (map (f) es)
+  ExprEmpty a e -> ExprEmpty a (f e)
+  ExprEval a e -> ExprEval a (f e)
+  ExprInclude a inc e -> ExprInclude a inc (f e)
+  ExprPrint a e -> ExprPrint a (f e)
+  ExprShellExec a parts -> ExprShellExec a (map (transformStringPartWith f) parts)
+  ExprExit a kind mStatus -> ExprExit a kind (fmap (f) mStatus)
+  ExprThrow a e -> ExprThrow a (f e)
   ExprConstFetch a qn -> ExprConstFetch a qn
 
 -- | Transform array or list item recursively.
-transformArrayItem :: (Expr a -> Expr a) -> ArrayItem a -> ArrayItem a
-transformArrayItem f = \case
-  item@(ArrayItem {}) -> item { itemKey = fmap (transformExpr f) (itemKey item), itemValue = transformExpr f (itemValue item) }
+transformArrayItemWith :: (Expr a -> Expr a) -> ArrayItem a -> ArrayItem a
+transformArrayItemWith f = \case
+  item@(ArrayItem {}) -> item { itemKey = fmap (f) (itemKey item), itemValue = f (itemValue item) }
   item@(ArrayItemEmpty _) -> item
 
 -- | Transform string part in interpolated string.
-transformStringPart :: (Expr a -> Expr a) -> StringPart a -> StringPart a
-transformStringPart f = \case
+transformStringPartWith :: (Expr a -> Expr a) -> StringPart a -> StringPart a
+transformStringPartWith f = \case
   StrLit t -> StrLit t
-  StrExpr e -> StrExpr (transformExpr f e)
+  StrExpr e -> StrExpr (f e)
 
 -- | Transform attribute group recursively.
-transformAttributeGroup :: (Expr a -> Expr a) -> AttributeGroup a -> AttributeGroup a
-transformAttributeGroup f (AttributeGroup ann attrs) =
-  AttributeGroup ann (map (transformAttribute f) attrs)
+transformAttributeGroupWith :: (Expr a -> Expr a) -> AttributeGroup a -> AttributeGroup a
+transformAttributeGroupWith f (AttributeGroup ann attrs) =
+  AttributeGroup ann (map (transformAttributeWith f) attrs)
 
 -- | Transform attribute recursively.
-transformAttribute :: (Expr a -> Expr a) -> Attribute a -> Attribute a
-transformAttribute f (Attribute ann name args) =
-  Attribute ann name (map (transformArg f) args)
+transformAttributeWith :: (Expr a -> Expr a) -> Attribute a -> Attribute a
+transformAttributeWith f (Attribute ann name args) =
+  Attribute ann name (map (transformArgWith f) args)
 
 -- | Transform argument expression.
-transformArg :: (Expr a -> Expr a) -> Arg a -> Arg a
-transformArg f arg = arg { argExpr = transformExpr f (argExpr arg) }
+transformArgWith :: (Expr a -> Expr a) -> Arg a -> Arg a
+transformArgWith f arg = arg { argExpr = f (argExpr arg) }
 
 -- | Transform parameter recursively.
-transformParam :: (Expr a -> Expr a) -> Param a -> Param a
-transformParam f p = p
-  { paramAttrs = map (transformAttributeGroup f) (paramAttrs p)
-  , paramDefault = fmap (transformExpr f) (paramDefault p)
-  , paramHooks = map (transformHook f) (paramHooks p)
+transformParamWith :: (Expr a -> Expr a) -> Param a -> Param a
+transformParamWith f p = p
+  { paramAttrs = map (transformAttributeGroupWith f) (paramAttrs p)
+  , paramDefault = fmap (f) (paramDefault p)
+  , paramHooks = map (transformHookWith f) (paramHooks p)
   }
 
 -- | Transform class members recursively.
-transformClassMember :: (Expr a -> Expr a) -> ClassMember a -> ClassMember a
-transformClassMember f = \case
+transformClassMemberWith :: (Expr a -> Expr a) -> ClassMember a -> ClassMember a
+transformClassMemberWith f = \case
   MemberProperty p ->
-    let attrs' = map (transformAttributeGroup f) (propAttrs p)
-        items' = map (\(n, me) -> (n, fmap (transformExpr f) me)) (propItems p)
-        hooks' = map (transformHook f) (propHooks p)
+    let attrs' = map (transformAttributeGroupWith f) (propAttrs p)
+        items' = map (\(n, me) -> (n, fmap (f) me)) (propItems p)
+        hooks' = map (transformHookWith f) (propHooks p)
     in MemberProperty p { propAttrs = attrs', propItems = items', propHooks = hooks' }
   MemberMethod m ->
-    let attrs' = map (transformAttributeGroup f) (methodAttrs m)
-        params' = map (transformParam f) (methodParams m)
-        body' = fmap (map (transformStmt f)) (methodBody m)
+    let attrs' = map (transformAttributeGroupWith f) (methodAttrs m)
+        params' = map (transformParamWith f) (methodParams m)
+        body' = fmap (map (transformStmtWith f)) (methodBody m)
     in MemberMethod m { methodAttrs = attrs', methodParams = params', methodBody = body' }
   MemberConst c ->
-    let attrs' = map (transformAttributeGroup f) (constAttrs c)
-        items' = map (\(n, e) -> (n, transformExpr f e)) (constItems c)
+    let attrs' = map (transformAttributeGroupWith f) (constAttrs c)
+        items' = map (\(n, e) -> (n, f e)) (constItems c)
     in MemberConst c { constAttrs = attrs', constItems = items' }
   MemberTraitUse tu -> MemberTraitUse tu
   MemberEnumCase ec ->
-    let attrs' = map (transformAttributeGroup f) (enumCaseAttrs ec)
-        val' = fmap (transformExpr f) (enumCaseVal ec)
+    let attrs' = map (transformAttributeGroupWith f) (enumCaseAttrs ec)
+        val' = fmap (f) (enumCaseVal ec)
     in MemberEnumCase ec { enumCaseAttrs = attrs', enumCaseVal = val' }
 
 -- | Transform property hook.
-transformHook :: (Expr a -> Expr a) -> PropertyHook a -> PropertyHook a
-transformHook f h = h
-  { hookAttrs = map (transformAttributeGroup f) (hookAttrs h)
-  , hookBody = transformHookBody f (hookBody h)
+transformHookWith :: (Expr a -> Expr a) -> PropertyHook a -> PropertyHook a
+transformHookWith f h = h
+  { hookAttrs = map (transformAttributeGroupWith f) (hookAttrs h)
+  , hookBody = transformHookWithBodyWith f (hookBody h)
   }
 
 -- | Transform hook body.
-transformHookBody :: (Expr a -> Expr a) -> HookBody a -> HookBody a
-transformHookBody f = \case
-  HookExpr e -> HookExpr (transformExpr f e)
-  HookBlock stmts -> HookBlock (map (transformStmt f) stmts)
+transformHookWithBodyWith :: (Expr a -> Expr a) -> HookBody a -> HookBody a
+transformHookWithBodyWith f = \case
+  HookExpr e -> HookExpr (f e)
+  HookBlock stmts -> HookBlock (map (transformStmtWith f) stmts)
   HookAbstract -> HookAbstract
 
 -- | Transform statements recursively.
@@ -266,91 +273,96 @@ transformHookBody f = \case
 -- occurrences, alongside any initializer expressions. Catch clause variable
 -- bindings (@catch (Exception $var)@) have their variable names rewritten via
 -- @f@ in lockstep with catch body occurrences.
-transformStmt :: (Expr a -> Expr a) -> Stmt a -> Stmt a
-transformStmt f = \case
-  StmtExpr a e -> StmtExpr a (transformExpr f e)
-  StmtBlock a ss -> StmtBlock a (map (transformStmt f) ss)
+transformStmtWith :: (Expr a -> Expr a) -> Stmt a -> Stmt a
+transformStmtWith f = \case
+  StmtExpr a e -> StmtExpr a (f e)
+  StmtBlock a ss -> StmtBlock a (map (transformStmtWith f) ss)
   StmtIf a c thens elifs mElse ->
-    let c' = transformExpr f c
-        thens' = map (transformStmt f) thens
-        elifs' = map (\(cond, stmts) -> (transformExpr f cond, map (transformStmt f) stmts)) elifs
-        mElse' = fmap (map (transformStmt f)) mElse
+    let c' = f c
+        thens' = map (transformStmtWith f) thens
+        elifs' = map (\(cond, stmts) -> (f cond, map (transformStmtWith f) stmts)) elifs
+        mElse' = fmap (map (transformStmtWith f)) mElse
     in StmtIf a c' thens' elifs' mElse'
-  StmtWhile a c ss -> StmtWhile a (transformExpr f c) (map (transformStmt f) ss)
-  StmtDoWhile a ss c -> StmtDoWhile a (map (transformStmt f) ss) (transformExpr f c)
+  StmtWhile a c ss -> StmtWhile a (f c) (map (transformStmtWith f) ss)
+  StmtDoWhile a ss c -> StmtDoWhile a (map (transformStmtWith f) ss) (f c)
   StmtFor a inits conds incrs ss ->
-    StmtFor a (map (transformExpr f) inits) (map (transformExpr f) conds) (map (transformExpr f) incrs) (map (transformStmt f) ss)
+    StmtFor a (map (f) inits) (map (f) conds) (map (f) incrs) (map (transformStmtWith f) ss)
   StmtForeach a arr mKey val byRef ss ->
-    StmtForeach a (transformExpr f arr) (fmap (transformExpr f) mKey) (transformExpr f val) byRef (map (transformStmt f) ss)
+    StmtForeach a (f arr) (fmap (f) mKey) (f val) byRef (map (transformStmtWith f) ss)
   StmtSwitch a c cases ->
-    let c' = transformExpr f c
+    let c' = f c
         cases' = map (\case
-          SwitchCase ann ce ss -> SwitchCase ann (transformExpr f ce) (map (transformStmt f) ss)
-          SwitchDefault ann ss -> SwitchDefault ann (map (transformStmt f) ss)) cases
+          SwitchCase ann ce ss -> SwitchCase ann (f ce) (map (transformStmtWith f) ss)
+          SwitchDefault ann ss -> SwitchDefault ann (map (transformStmtWith f) ss)) cases
     in StmtSwitch a c' cases'
-  StmtBreak a me -> StmtBreak a (fmap (transformExpr f) me)
-  StmtContinue a me -> StmtContinue a (fmap (transformExpr f) me)
-  StmtReturn a me -> StmtReturn a (fmap (transformExpr f) me)
-  StmtThrowStmt a e -> StmtThrowStmt a (transformExpr f e)
+  StmtBreak a me -> StmtBreak a (fmap (f) me)
+  StmtContinue a me -> StmtContinue a (fmap (f) me)
+  StmtReturn a me -> StmtReturn a (fmap (f) me)
+  StmtThrowStmt a e -> StmtThrowStmt a (f e)
   StmtTry a tryStmts catches mFinally ->
-    let tryStmts' = map (transformStmt f) tryStmts
+    let tryStmts' = map (transformStmtWith f) tryStmts
         catches' = map (\c ->
           let var' = fmap (\vn@(VarName va _) ->
                 case f (ExprVar va (SimpleVar va vn)) of
                   ExprVar _ (SimpleVar _ newVn) -> newVn
                   _                             -> vn) (catchVar c)
-              body' = map (transformStmt f) (catchBody c)
+              body' = map (transformStmtWith f) (catchBody c)
           in c { catchVar = var', catchBody = body' }) catches
-        mFinally' = fmap (map (transformStmt f)) mFinally
+        mFinally' = fmap (map (transformStmtWith f)) mFinally
     in StmtTry a tryStmts' catches' mFinally'
   StmtNamespace a mName mStmts ->
-    StmtNamespace a mName (fmap (map (transformStmt f)) mStmts)
+    StmtNamespace a mName (fmap (map (transformStmtWith f)) mStmts)
   StmtUse a ut ucs -> StmtUse a ut ucs
   StmtGroupUse a ut qn ucs -> StmtGroupUse a ut qn ucs
   StmtConst a c ->
-    let attrs' = map (transformAttributeGroup f) (constAttrs c)
-        items' = map (\(n, e) -> (n, transformExpr f e)) (constItems c)
+    let attrs' = map (transformAttributeGroupWith f) (constAttrs c)
+        items' = map (\(n, e) -> (n, f e)) (constItems c)
     in StmtConst a c { constAttrs = attrs', constItems = items' }
   StmtFunction a fn ->
-    let attrs' = map (transformAttributeGroup f) (funcAttrs fn)
-        params' = map (transformParam f) (funcParams fn)
-        body' = map (transformStmt f) (funcBody fn)
+    let attrs' = map (transformAttributeGroupWith f) (funcAttrs fn)
+        params' = map (transformParamWith f) (funcParams fn)
+        body' = map (transformStmtWith f) (funcBody fn)
     in StmtFunction a fn { funcAttrs = attrs', funcParams = params', funcBody = body' }
   StmtClass a cd ->
-    let attrs' = map (transformAttributeGroup f) (classAttrs cd)
-        members' = map (transformClassMember f) (classMembers cd)
+    let attrs' = map (transformAttributeGroupWith f) (classAttrs cd)
+        members' = map (transformClassMemberWith f) (classMembers cd)
     in StmtClass a cd { classAttrs = attrs', classMembers = members' }
   StmtInterface a id' ->
-    let attrs' = map (transformAttributeGroup f) (ifaceAttrs id')
-        members' = map (transformClassMember f) (ifaceMembers id')
+    let attrs' = map (transformAttributeGroupWith f) (ifaceAttrs id')
+        members' = map (transformClassMemberWith f) (ifaceMembers id')
     in StmtInterface a id' { ifaceAttrs = attrs', ifaceMembers = members' }
   StmtTrait a td ->
-    let attrs' = map (transformAttributeGroup f) (traitAttrs td)
-        members' = map (transformClassMember f) (traitMembers td)
+    let attrs' = map (transformAttributeGroupWith f) (traitAttrs td)
+        members' = map (transformClassMemberWith f) (traitMembers td)
     in StmtTrait a td { traitAttrs = attrs', traitMembers = members' }
   StmtEnum a ed ->
-    let attrs' = map (transformAttributeGroup f) (enumAttrs ed)
-        members' = map (transformClassMember f) (enumMembers ed)
+    let attrs' = map (transformAttributeGroupWith f) (enumAttrs ed)
+        members' = map (transformClassMemberWith f) (enumMembers ed)
     in StmtEnum a ed { enumAttrs = attrs', enumMembers = members' }
-  StmtEcho a es -> StmtEcho a (map (transformExpr f) es)
-  StmtGlobal a es -> StmtGlobal a (map (transformExpr f) es)
+  StmtEcho a es -> StmtEcho a (map (f) es)
+  StmtGlobal a es -> StmtGlobal a (map (f) es)
   StmtStatic a items ->
     let items' = map (\(vn@(VarName va _), me) ->
           let vn' = case f (ExprVar va (SimpleVar va vn)) of
                 ExprVar _ (SimpleVar _ newVn) -> newVn
                 _                             -> vn
-              me' = fmap (transformExpr f) me
+              me' = fmap (f) me
           in (vn', me')) items
     in StmtStatic a items'
   StmtDeclare a dirs mBody ->
-    StmtDeclare a (map (\d -> d { declareDirectiveValue = transformExpr f (declareDirectiveValue d) }) dirs)
-                  (fmap (map (transformStmt f)) mBody)
+    StmtDeclare a (map (\d -> d { declareDirectiveValue = f (declareDirectiveValue d) }) dirs)
+                  (fmap (map (transformStmtWith f)) mBody)
   StmtGoto a lbl -> StmtGoto a lbl
   StmtLabel a lbl -> StmtLabel a lbl
-  StmtUnset a es -> StmtUnset a (map (transformExpr f) es)
+  StmtUnset a es -> StmtUnset a (map (f) es)
   StmtInlineHtml a t -> StmtInlineHtml a t
   StmtHaltCompiler a t -> StmtHaltCompiler a t
   StmtEmpty a -> StmtEmpty a
+
+-- | Public recursive statement transformation. Applies @f@ bottom-up to every
+-- expression in the statement tree.
+transformStmt :: (Expr a -> Expr a) -> Stmt a -> Stmt a
+transformStmt f = transformStmtWith (transformExpr f)
 
 -- | Unconditional monoidal query over expressions: applies @q@ to every node,
 -- regardless of whether an ancestor already matched. Used internally by

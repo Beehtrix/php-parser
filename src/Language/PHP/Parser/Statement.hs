@@ -34,7 +34,7 @@ import qualified Language.PHP.Parser.Megaparsec as M
 import qualified Text.Megaparsec.Char as C
 
 import Language.PHP.AST
-import Language.PHP.Fold (queryExpr, queryStmt, transformExpr, allExprs, allParamsExpr, foldStmt)
+import Language.PHP.Fold (queryExpr, queryStmt, transformExprChildren, allExprs, allParamsExpr, foldStmt)
 import Language.PHP.Span (Span (..), SourcePos (..), combineSpans)
 import Language.PHP.Parser.Lexer
 import qualified Language.PHP.Parser.ControlFlow as Flow
@@ -1140,38 +1140,49 @@ closureMagicContext ctx = ctx { magicFunction = Just "{closure}", magicMethod = 
 -- ternaries and null-coalescing before it rejects non-static closures in the
 -- surviving expression, so @false && function () {}@ is valid PHP.
 pruneFoldedConstantBranches :: MagicContext -> Expr Span -> Expr Span
-pruneFoldedConstantBranches ctx = transformExpr prune
+pruneFoldedConstantBranches ctx = pruneExpr ctx
   where
-    prune expr = case expr of
+    -- Nested closures and arrow functions have their own @__FUNCTION__@ and
+    -- @__METHOD__@ values; switch context before descending into them. Other
+    -- expressions stay in the enclosing declaration's context.
+    pruneExpr current expr =
+      let childCtx = case expr of
+            ExprClosure {} -> closureMagicContext current
+            ExprArrowFunction {} -> closureMagicContext current
+            _ -> current
+          expr' = transformExprChildren (pruneExpr childCtx) expr
+      in prune current expr'
+
+    prune current expr = case expr of
       ExprBinary a op left right
         | op == OpBoolAnd || op == OpLogicalAnd ->
-            case constTruthy ctx left of
+            case constTruthy current left of
               Just False -> boolLit a False
-              Just True  -> foldBoolRight a op left right
+              Just True  -> foldBoolRight current a op left right
               Nothing    -> expr
         | op == OpBoolOr || op == OpLogicalOr ->
-            case constTruthy ctx left of
+            case constTruthy current left of
               Just True  -> boolLit a True
-              Just False -> foldBoolRight a op left right
+              Just False -> foldBoolRight current a op left right
               Nothing    -> expr
       ExprTernary _ cond Nothing falseBranch ->
-        case constTruthy ctx cond of
+        case constTruthy current cond of
           Just True  -> cond
           Just False -> falseBranch
           Nothing    -> expr
       ExprTernary _ cond (Just trueBranch) falseBranch ->
-        case constTruthy ctx cond of
+        case constTruthy current cond of
           Just True  -> trueBranch
           Just False -> falseBranch
           Nothing    -> expr
       ExprNullCoalesce _ left right ->
-        case constIsNull ctx left of
+        case constIsNull current left of
           Just True  -> right
           Just False -> left
           Nothing    -> expr
       _ -> expr
 
-    foldBoolRight a op left right = case constTruthy ctx right of
+    foldBoolRight current a op left right = case constTruthy current right of
       Just b -> boolLit a b
       Nothing -> ExprBinary a op left right
 
@@ -1477,15 +1488,20 @@ intScalar value
   | otherwise = CSFloat (fromInteger value)
 
 unaryScalar :: UnOp -> ConstScalar -> Maybe ConstScalar
-unaryScalar op v = case (op, v) of
-  (OpUnaryMinus, CSInt n) -> Just (intScalar (negate n))
-  (OpUnaryMinus, CSFloat d) -> Just (CSFloat (negate d))
-  (OpUnaryPlus, CSInt n) -> Just (CSInt n)
-  (OpUnaryPlus, CSFloat d) -> Just (CSFloat d)
-  (OpBoolNot, _) -> Just (CSBool (not (scalarTruthy v)))
-  (OpBitNot, _) -> do
-    n <- bitOperand v
-    Just (CSInt (wrapInt64 (complement n)))
+unaryScalar op v = case op of
+  OpUnaryMinus -> do
+    v' <- numericScalar v
+    case v' of
+      CSInt n -> Just (intScalar (negate n))
+      CSFloat d -> Just (CSFloat (negate d))
+      _ -> Nothing
+  OpUnaryPlus -> numericScalar v
+  OpBoolNot -> Just (CSBool (not (scalarTruthy v)))
+  OpBitNot -> case v of
+    CSString bytes -> Just (CSString (BS.pack [fromIntegral (complement byte) | byte <- BS.unpack bytes]))
+    _ -> do
+      n <- bitOperand v
+      Just (CSInt (wrapInt64 (complement n)))
   _ -> Nothing
 
 -- | Fold compile-time casts (PHP 8.5 allows casts in constant expressions).
@@ -1497,7 +1513,7 @@ castScalar cast value = case cast of
     CSFloat d -> CSInt <$> doubleToInt d
     CSBool b -> Just (CSInt (if b then 1 else 0))
     CSNull -> Just (CSInt 0)
-    CSString bytes -> CSInt <$> numericStringToInt bytes
+    CSString bytes -> CSInt <$> castStringToInt bytes
     CSArray entries -> Just (CSInt (if null entries then 0 else 1))
     CSUnknownPath _ -> Nothing
   CastFloat -> case value of
@@ -1505,7 +1521,7 @@ castScalar cast value = case cast of
     CSFloat d -> Just (CSFloat d)
     CSBool b -> Just (CSFloat (if b then 1 else 0))
     CSNull -> Just (CSFloat 0)
-    CSString bytes -> CSFloat <$> numericStringToFloat bytes
+    CSString bytes -> CSFloat <$> castStringToFloat bytes
     CSArray entries -> Just (CSFloat (if null entries then 0 else 1))
     CSUnknownPath _ -> Nothing
   CastString -> CSString <$> scalarToString value
@@ -1534,15 +1550,19 @@ doubleToInt d
   where
     truncated = truncate d
 
-numericStringToInt :: BS.ByteString -> Maybe Integer
-numericStringToInt bytes = case numericStringValue bytes of
+-- | PHP string casts read the leading numeric prefix and yield zero when the
+-- string does not start with a number: @(int)"1abc"@ is 1, @(int)"abc"@ is 0.
+castStringToInt :: BS.ByteString -> Maybe Integer
+castStringToInt bytes = case numericPrefixValue bytes of
+  Nothing -> Just 0
   Just (NumericInt n) -> Just n
   Just (NumericFloat d) -> doubleToInt d
   Just (NumericOverflowFloat d) -> doubleToInt d
-  Nothing -> Nothing
 
-numericStringToFloat :: BS.ByteString -> Maybe Double
-numericStringToFloat bytes = numericStringValue bytes >>= numericValueDouble
+castStringToFloat :: BS.ByteString -> Maybe Double
+castStringToFloat bytes = Just $ case numericPrefixValue bytes of
+  Nothing -> 0
+  Just value -> fromMaybe 0 (numericValueDouble value)
 
 -- | PHP's numeric-string coercion for arithmetic operands.
 numericScalar :: ConstScalar -> Maybe ConstScalar
@@ -1611,12 +1631,33 @@ bitOperand = \case
   _ -> Nothing
 
 bitwiseScalar
-  :: (Integer -> Integer -> Integer)
+  :: Bool
+  -> (Integer -> Integer -> Integer)
   -> ConstScalar -> ConstScalar -> Maybe ConstScalar
-bitwiseScalar op l r = do
-  a <- bitOperand l
-  b <- bitOperand r
-  Just (CSInt (wrapInt64 (op a b)))
+bitwiseScalar shorter op l r = case (l, r) of
+  (CSString a, CSString b) -> Just (CSString (stringBitwise shorter op a b))
+  _ -> do
+    a <- bitOperand l
+    b <- bitOperand r
+    Just (CSInt (wrapInt64 (op a b)))
+
+-- | PHP bytewise string bitwise operation: @&@ keeps the shorter length; @|@
+-- and @^@ keep the longer length with the shorter operand padded by NUL bytes.
+stringBitwise
+  :: Bool -> (Integer -> Integer -> Integer)
+  -> BS.ByteString -> BS.ByteString -> BS.ByteString
+stringBitwise shorter op a b =
+  BS.pack
+    [ fromIntegral (fromInteger (op (byteAt a i) (byteAt b i)) .&. (0xff :: Integer))
+    | i <- [0 .. resultLen - 1]
+    ]
+  where
+    lenA = BS.length a
+    lenB = BS.length b
+    resultLen = if shorter then min lenA lenB else max lenA lenB
+    byteAt bytes i
+      | i < BS.length bytes = toInteger (BS.index bytes i)
+      | otherwise = 0
 
 shiftLeftScalar :: ConstScalar -> ConstScalar -> Maybe ConstScalar
 shiftLeftScalar l r = case (bitOperand l, bitOperand r) of
@@ -1668,8 +1709,36 @@ compareScalar (CSFloat a) (CSInt b)
   | isNaN a = Nothing
   | otherwise = Just (compare a (fromInteger b))
 compareScalar (CSString a) (CSString b) = compareNumericStrings a b
+compareScalar (CSInt a) (CSString b) = numberStringOrdering (CSInt a) b
+compareScalar (CSString a) (CSInt b) = invertOrdering <$> numberStringOrdering (CSInt b) a
+compareScalar (CSFloat a) (CSString b) = numberStringOrdering (CSFloat a) b
+compareScalar (CSString a) (CSFloat b) = invertOrdering <$> numberStringOrdering (CSFloat b) a
 compareScalar (CSArray a) (CSArray b) = compareConstArrays a b
 compareScalar _ _ = Nothing
+
+-- | PHP 8 number-to-string comparison: numeric strings compare numerically,
+-- non-numeric strings compare after converting the number to a string.
+numberStringOrdering :: ConstScalar -> BS.ByteString -> Maybe Ordering
+numberStringOrdering number bytes = case numericStringValue bytes of
+  Just value -> case number of
+    CSInt n -> compareNumericValues (NumericInt n) value
+    CSFloat d -> numericValueDouble value >>= compareFiniteFloats d
+    _ -> Nothing
+  Nothing -> do
+    text <- scalarToString number
+    Just (compare text bytes)
+
+-- | PHP 8 loose equality of a number and a string: a non-numeric string is
+-- never loosely equal to a number.
+numberStringEqual :: ConstScalar -> BS.ByteString -> Maybe Bool
+numberStringEqual number bytes = case numericStringValue bytes of
+  Nothing -> Just False
+  Just _ -> fmap (== EQ) (numberStringOrdering number bytes)
+
+invertOrdering :: Ordering -> Ordering
+invertOrdering LT = GT
+invertOrdering EQ = EQ
+invertOrdering GT = LT
 
 -- | PHP's array ordering: shorter arrays are smaller; with equal counts the
 -- entries of the left array are compared in key order against the right one.
@@ -1781,9 +1850,26 @@ data NumericValue
   deriving (Eq, Show)
 
 numericStringValue :: BS.ByteString -> Maybe NumericValue
-numericStringValue bytes = do
-  let input = stripPhpWhitespace (BSC.unpack bytes)
-      (sign, afterSign) = case input of
+numericStringValue bytes =
+  case parseNumericPrefix (stripPhpWhitespace (BSC.unpack bytes)) of
+    Just (value, "") -> Just value
+    _ -> Nothing
+
+-- | The leading numeric prefix of a string, ignoring trailing characters, for
+-- PHP's @(int)@ and @(float)@ casts.
+numericPrefixValue :: BS.ByteString -> Maybe NumericValue
+numericPrefixValue bytes =
+  fst <$> parseNumericPrefix (dropWhile isPhpWhitespace (BSC.unpack bytes))
+
+stripPhpWhitespace :: String -> String
+stripPhpWhitespace = reverse . dropWhile isPhpWhitespace . reverse . dropWhile isPhpWhitespace
+
+isPhpWhitespace :: Char -> Bool
+isPhpWhitespace c = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+
+parseNumericPrefix :: String -> Maybe (NumericValue, String)
+parseNumericPrefix input = do
+  let (sign, afterSign) = case input of
         ('-':rest) -> ((-1) :: Integer, rest)
         ('+':rest) -> (1, rest)
         _ -> (1, input)
@@ -1795,42 +1881,41 @@ numericStringValue bytes = do
     then Nothing
     else do
       let (hasExponent, exponentValue, remaining) = parseExponent afterFraction
-      if not (null remaining)
-        then Nothing
-        else if not hasFraction && not hasExponent
-          then
-            let signed = sign * digitsToInteger integerDigits
-            in if signed >= phpIntMin && signed <= phpIntMax
-                 then Just (NumericInt signed)
-                 else Just (NumericOverflowFloat (fromInteger signed))
-          else
-            let mantissaDigits = integerDigits ++ fractionDigits
-                significant = dropWhile (== '0') mantissaDigits
-            in if null significant
-                 then Just (NumericFloat 0)
-                 else
-                   let leadingZeros = length mantissaDigits - length significant
-                       magnitude = exponentValue + toInteger (length integerDigits - leadingZeros) - 1
-                   in if magnitude > 309
-                        then Just (NumericFloat (if sign < 0 then -1 / 0 else 1 / 0))
-                        else if magnitude < -325
-                          then Just (NumericFloat 0)
-                          else if length mantissaDigits > 2000
-                            then
-                              let integerValue = digitsToDouble integerDigits
-                                  fractionValue = digitsToDouble fractionDigits / (10 ** fromIntegral (length fractionDigits))
-                                  scale = 10 ** fromIntegral (exponentValue :: Integer) :: Double
-                              in Just (NumericFloat (fromIntegral sign * (integerValue + fractionValue) * scale))
-                            else
-                              let normalized =
-                                    (if sign < 0 then "-" else "")
-                                      <> (if null integerDigits then "0" else integerDigits)
-                                      <> (if null fractionDigits then "" else "." <> fractionDigits)
-                                      <> (if hasExponent then "e" ++ show (exponentValue :: Integer) else "")
-                              in NumericFloat <$> (readMaybe normalized :: Maybe Double)
+      if not hasFraction && not hasExponent
+        then
+          let signed = sign * digitsToInteger integerDigits
+              value
+                | signed >= phpIntMin && signed <= phpIntMax = NumericInt signed
+                | otherwise = NumericOverflowFloat (fromInteger signed)
+          in Just (value, remaining)
+        else
+          let mantissaDigits = integerDigits ++ fractionDigits
+              significant = dropWhile (== '0') mantissaDigits
+          in if null significant
+               then Just (NumericFloat 0, remaining)
+               else
+                 let leadingZeros = length mantissaDigits - length significant
+                     magnitude = exponentValue + toInteger (length integerDigits - leadingZeros) - 1
+                 in if magnitude > 309
+                      then Just (NumericFloat (if sign < 0 then -1 / 0 else 1 / 0), remaining)
+                      else if magnitude < -325
+                        then Just (NumericFloat 0, remaining)
+                        else if length mantissaDigits > 2000
+                          then
+                            let integerValue = digitsToDouble integerDigits
+                                fractionValue = digitsToDouble fractionDigits / (10 ** fromIntegral (length fractionDigits))
+                                scale = 10 ** fromIntegral (exponentValue :: Integer) :: Double
+                            in Just (NumericFloat (fromIntegral sign * (integerValue + fractionValue) * scale), remaining)
+                          else
+                            let normalized =
+                                  (if sign < 0 then "-" else "")
+                                    <> (if null integerDigits then "0" else integerDigits)
+                                    <> (if null fractionDigits then "" else "." <> fractionDigits)
+                                    <> (if hasExponent then "e" ++ show (exponentValue :: Integer) else "")
+                            in case readMaybe normalized :: Maybe Double of
+                                 Just numericFloat -> Just (NumericFloat numericFloat, remaining)
+                                 Nothing -> Nothing
   where
-    stripPhpWhitespace = reverse . dropWhile isPhpWhitespace . reverse . dropWhile isPhpWhitespace
-    isPhpWhitespace c = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
     isAsciiDigit c = c >= '0' && c <= '9'
     digitsToDouble :: String -> Double
     digitsToDouble = foldl (\acc digit -> acc * 10 + fromIntegral (fromEnum digit - fromEnum '0')) 0
@@ -1850,6 +1935,14 @@ numericStringValue bytes = do
 
 compareNumericValues :: NumericValue -> NumericValue -> Maybe Ordering
 compareNumericValues (NumericInt a) (NumericInt b) = Just (compare a b)
+compareNumericValues (NumericInt _) (NumericOverflowFloat d)
+  -- An integer-form string beyond int64 is outside [phpIntMin, phpIntMax], so
+  -- its sign decides the ordering against any in-range integer.
+  | d > 0 = Just LT
+  | d < 0 = Just GT
+  | otherwise = Nothing
+compareNumericValues (NumericOverflowFloat d) (NumericInt b) =
+  invertOrdering <$> compareNumericValues (NumericInt b) (NumericOverflowFloat d)
 compareNumericValues a b = do
   x <- numericValueDouble a
   y <- numericValueDouble b
@@ -1888,6 +1981,10 @@ eqScalar l r = case (l, r) of
   (CSString a, CSString b)
     | a == b -> Just True
     | otherwise -> fmap (== EQ) (compareNumericStrings a b)
+  (CSInt _, CSString b) -> numberStringEqual l b
+  (CSString a, CSInt _) -> numberStringEqual r a
+  (CSFloat _, CSString b) -> numberStringEqual l b
+  (CSString a, CSFloat _) -> numberStringEqual r a
   (CSUnknownPath _, CSString b) -> unknownAbsolutePathEqualsString b
   (CSString b, CSUnknownPath _) -> unknownAbsolutePathEqualsString b
   (CSUnknownPath _, CSNull) -> Just False
@@ -1934,6 +2031,15 @@ identicalConstArrays a b
           if sameValue then go restA restB else Just False
     go _ _ = Just False
 
+-- | PHP's modulo converts both numeric operands to integers, truncating floats.
+modOperand :: ConstScalar -> Maybe Integer
+modOperand value = do
+  coerced <- numericScalar value
+  case coerced of
+    CSInt n -> Just n
+    CSFloat d -> doubleToInt d
+    _ -> Nothing
+
 binaryScalar :: BinOp -> ConstScalar -> ConstScalar -> Maybe ConstScalar
 binaryScalar op l r = case op of
   OpAdd -> case (l, r) of
@@ -1955,15 +2061,13 @@ binaryScalar op l r = case op of
       (CSFloat a, CSFloat b) | b /= 0 -> Just (CSFloat (a / b))
       _ -> Nothing
   OpMod -> do
-    l' <- numericScalar l
-    r' <- numericScalar r
-    case (l', r') of
-      (CSInt a, CSInt b) | b /= 0 -> Just (CSInt (a `rem` b))
-      _ -> Nothing
+    a <- modOperand l
+    b <- modOperand r
+    if b /= 0 then Just (CSInt (a `rem` b)) else Nothing
   OpPow -> powScalar l r
-  OpBitAnd -> bitwiseScalar (.&.) l r
-  OpBitOr -> bitwiseScalar (.|.) l r
-  OpBitXor -> bitwiseScalar xor l r
+  OpBitAnd -> bitwiseScalar True (.&.) l r
+  OpBitOr -> bitwiseScalar False (.|.) l r
+  OpBitXor -> bitwiseScalar False xor l r
   OpShiftLeft -> shiftLeftScalar l r
   OpShiftRight -> shiftRightScalar l r
   OpConcat -> do
@@ -2141,7 +2245,9 @@ parseFunction = withSpan $ do
   attrs <- M.try (parseAttributes <* keyword_ "function" <* M.notFollowedBy (symbol "("))
   byRef <- (True <$ symbol "&") <|> pure False
   name <- functionIdentifier
-  params <- parens (parseParamList (parseParamInContext NonConstructorParam))
+  let Ident _ functionName = name
+      functionMagic = MagicContext Nothing Nothing (Just functionName) (Just functionName)
+  params <- parens (parseParamList (parseParamInContextWithMagic NonConstructorParam functionMagic))
   retType <- parseReturnType
   Flow.checkFunctionReturnType retType
   body <- braces (Flow.withFunctionScope parseMixedBody)

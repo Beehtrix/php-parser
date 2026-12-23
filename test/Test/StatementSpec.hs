@@ -2031,6 +2031,38 @@ statementTests = testGroup "Statement & Declaration Specifications"
           <> "return 1;"
           <> T.concat (replicate 31 "}) {}")
 
+  , testCase "Fold constant expression review edge cases (Issue #463)" $ do
+      mapM_ assertParsesOk
+        [ "<?php class C { function f($x = static function ($y = (__FUNCTION__ === \"f\") ? function () {} : 1) {}) {} }"
+        , "<?php function f($x = (__FUNCTION__ === \"f\") || function () {}) {}"
+        , "<?php class C { public function f($x = (__FUNCTION__ === \"f\") || function () {}) {} }"
+        , "<?php function f($x = (0 == \"0\") || function () {}) {}"
+        , "<?php function f($x = (0.0 == \"0\") || function () {}) {}"
+        , "<?php function f($x = (0 == \"foo\") && function () {}) {}"
+        , "<?php function f($x = (0.5 == \"foo\") && function () {}) {}"
+        , "<?php function f($x = (0 == \"\") && function () {}) {}"
+        , "<?php function f($x = (\"9223372036854775807\" == \"9223372036854775808\") && function () {}) {}"
+        , "<?php function f($x = (\"9223372036854775807\" < \"9223372036854775808\") || function () {}) {}"
+        , "<?php function f($x = (\"0\" & \"0\") && function () {}) {}"
+        , "<?php function f($x = (\"0\" | \"\") && function () {}) {}"
+        , "<?php function f($x = (\"00\" & \"0\") === \"0\" || function () {}) {}"
+        , "<?php function f($x = (\"0\" | \"00\") === \"00\" || function () {}) {}"
+        , "<?php function f($x = (\"0\" ^ \"0\") === \"\\0\" || function () {}) {}"
+        , "<?php function f($x = (2.0 % 2) && function () {}) {}"
+        , "<?php function f($x = (2.9 % 2.1) && function () {}) {}"
+        , "<?php function f($x = +\"0\" && function () {}) {}"
+        , "<?php function f($x = -\"0\" && function () {}) {}"
+        , "<?php function f($x = +false && function () {}) {}"
+        , "<?php function f($x = ((int)\"abc\") && function () {}) {}"
+        , "<?php function f($x = ((int)\"abc\" === 0) || function () {}) {}"
+        , "<?php function f($x = ((int)\"1abc\" === 1) || function () {}) {}"
+        , "<?php function f($x = ((float)\"1abc\" === 1.0) || function () {}) {}"
+        , "<?php function f($x = ((float)\"abc\" === 0.0) || function () {}) {}"
+        , "<?php function f($x = ((int)\" 12x\" === 12) || function () {}) {}"
+        , "<?php function f($x = ((int)\"1.9\" === 1) || function () {}) {}"
+        , "<?php function f($x = ((float)\"0.5abc\" === 0.5) || function () {}) {}"
+        ]
+
   , testCase "Reject untyped readonly properties and constructor promotion (Issue #204)" $ do
       mapM_ assertParsesFail
         [ "<?php class Foo { public readonly $bar; }"
