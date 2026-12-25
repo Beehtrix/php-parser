@@ -20,6 +20,8 @@ module Language.PHP.Parser.Lexer
   , withSpan
   , withSuppressedParamDefaultCheck
   , paramDefaultCheckSuppressed
+  , getCurrentNamespace
+  , setCurrentNamespace
   , toSourcePos
   -- * Whitespace, Comments, Trivia
   , sc
@@ -217,6 +219,14 @@ withSuppressedParamDefaultCheck p = do
 -- | Whether nested parameter-default validation is currently suppressed.
 paramDefaultCheckSuppressed :: Parser Bool
 paramDefaultCheckSuppressed = Session.suppressParamDefaultCheck <$> get
+
+-- | The active namespace body, or 'Nothing' in global code.
+getCurrentNamespace :: Parser (Maybe Text)
+getCurrentNamespace = Session.currentNamespace <$> get
+
+-- | Set the active namespace for the statements that follow.
+setCurrentNamespace :: Maybe Text -> Parser ()
+setCurrentNamespace namespace = modify' (Session.setCurrentNamespace namespace)
 
 -- | Take all accumulated trivia and reset the trivia buffer.
 takeTrivia :: Parser [Trivia]

@@ -34,7 +34,7 @@ import qualified Language.PHP.Parser.Megaparsec as M
 import qualified Text.Megaparsec.Char as C
 
 import Language.PHP.AST
-import Language.PHP.Fold (queryExpr, queryStmt, transformExprChildren, allExprs, allParamsExpr, foldStmt)
+import Language.PHP.Fold (queryExpr, queryStmt, transformExprChildren, allExprs, exprChildren, stmtChildren, foldStmt)
 import Language.PHP.Span (Span (..), SourcePos (..), combineSpans)
 import Language.PHP.Parser.Lexer
 import qualified Language.PHP.Parser.ControlFlow as Flow
@@ -84,7 +84,9 @@ parseExprWithGrammarDeferred grammar = do
   deferred <- paramDefaultCheckSuppressed
   parsed <- withSuppressedParamDefaultCheck (parseGroupedExprWithGrammar grammar)
   let expr = peExpr parsed
-  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem emptyMagicContext expr) $
+  namespace <- getCurrentNamespace
+  let magicCtx = emptyMagicContext { magicNamespace = namespace }
+  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem magicCtx expr) $
     modifierError "Closures in constant expressions must be static"
   pure expr
 
@@ -97,7 +99,9 @@ parseGroupedExprDeferred = do
   deferred <- paramDefaultCheckSuppressed
   parsed <- withSuppressedParamDefaultCheck parseGroupedExpr
   let expr = peExpr parsed
-  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem emptyMagicContext expr) $
+  namespace <- getCurrentNamespace
+  let magicCtx = emptyMagicContext { magicNamespace = namespace }
+  when (not deferred && hasClosureSyntax expr && hasDeferredClosureProblem magicCtx expr) $
     modifierError "Closures in constant expressions must be static"
   pure parsed
 
@@ -753,11 +757,19 @@ parseNamespace = withSpan $ do
         form <- (BracketedNamespace <$ lookAhead (symbol "{")) <|> (UnbracketedNamespace <$ semi)
         pure (mName, form)
   enterNamespace form
+  let namespaceText = case mName of
+        Just (QualifiedName _ _ parts) | not (null parts) -> Just (T.intercalate "\\" parts)
+        _ -> Nothing
   case form of
     BracketedNamespace -> do
+      previousNamespace <- getCurrentNamespace
+      setCurrentNamespace namespaceText
       stmts <- braces (parseMixedBodyWith parseStmtWithConst)
+      setCurrentNamespace previousNamespace
       pure (\sp -> StmtNamespace sp mName (Just stmts))
-    UnbracketedNamespace -> pure (\sp -> StmtNamespace sp mName Nothing)
+    UnbracketedNamespace -> do
+      setCurrentNamespace namespaceText
+      pure (\sp -> StmtNamespace sp mName Nothing)
   where
     parseNamespaceName = M.try $ do
       qn@(QualifiedName _ kind _) <- namespaceName
@@ -1100,12 +1112,20 @@ containsNew = maybe False getAny . queryExpr (\case
 containsNonStaticClosure :: MagicContext -> Expr Span -> Bool
 containsNonStaticClosure ctx expr
   | not (hasClosureSyntax expr) = False
-  | otherwise =
-      maybe False getAny (queryExpr (\case
-        ExprClosure _ _ _ isStatic _ _ _ _ -> Just (Any (not isStatic))
-        ExprArrowFunction {}               -> Just (Any False)
-        _                                  -> Nothing)
-        (pruneFoldedConstantBranches ctx expr))
+  | otherwise = getAny (go (pruneFoldedConstantBranches ctx expr))
+  where
+    -- Members and methods of an anonymous class are validated with their own
+    -- declaring contexts; constructor arguments and attributes stay in this
+    -- expression's scope.
+    go = \case
+      ExprClosure _ _ _ isStatic _ _ _ _ -> Any (not isStatic)
+      ExprArrowFunction {}               -> Any False
+      ExprNewAnonClass _ attrs _ args _ _ _ ->
+        foldMap go (attributeArgs attrs)
+          <> foldMap (\(Arg _ _ argExpr _) -> go argExpr) args
+      e -> exprChildren go (const (Any False)) e
+    attributeArgs = concatMap (\(AttributeGroup _ attrs) ->
+      concatMap (\(Attribute _ _ args) -> map (\(Arg _ _ argExpr _) -> argExpr) args) attrs)
 
 -- | Cheap syntactic check for the only constructs that can carry a deferred
 -- closure diagnostic: closures, arrow functions and anonymous classes. Avoids
@@ -1121,19 +1141,37 @@ hasClosureSyntax = getAny . queryExpr (\case
 -- (@__CLASS__@, @__TRAIT__@, @__FUNCTION__@, @__METHOD__@). A 'Nothing' field
 -- leaves the constant unknown, so folding stays conservative.
 data MagicContext = MagicContext
-  { magicClass    :: !(Maybe T.Text)
-  , magicTrait    :: !(Maybe T.Text)
-  , magicFunction :: !(Maybe T.Text)
-  , magicMethod   :: !(Maybe T.Text)
+  { magicNamespace   :: !(Maybe T.Text)
+  , magicClass       :: !(Maybe T.Text)
+  , magicTrait       :: !(Maybe T.Text)
+  , magicFunction    :: !(Maybe T.Text)
+  , magicMethod      :: !(Maybe T.Text)
+  , magicClosureName :: !T.Text
   } deriving (Eq, Show)
 
 emptyMagicContext :: MagicContext
-emptyMagicContext = MagicContext Nothing Nothing Nothing Nothing
+emptyMagicContext = MagicContext Nothing Nothing Nothing Nothing Nothing "{closure}"
 
--- | Context inside a closure or arrow function: the function name is
--- @{closure}@ while the enclosing class context stays in force.
+-- | PHP prefixes the namespace to function, class and trait names, but a
+-- method's @__FUNCTION__@ stays the bare method name.
+qualifyMagicName :: Maybe T.Text -> T.Text -> T.Text
+qualifyMagicName namespace name = case namespace of
+  Just prefix | not (T.null prefix) -> prefix <> "\\" <> name
+  _ -> name
+
+-- | Context inside a closure or arrow function: both magic names are the
+-- closure's name while the enclosing class and namespace stay in force.
 closureMagicContext :: MagicContext -> MagicContext
-closureMagicContext ctx = ctx { magicFunction = Just "{closure}", magicMethod = Just "{closure}" }
+closureMagicContext ctx = ctx
+  { magicFunction = Just (magicClosureName ctx)
+  , magicMethod = Just (magicClosureName ctx)
+  }
+
+-- | PHP 8.2/8.3 name a closure @{closure}@; PHP 8.4/8.5 add the source
+-- location. The parser accepts the union of the supported versions, so
+-- validation tries both naming conventions.
+closureNamingCandidates :: [T.Text]
+closureNamingCandidates = ["{closure}", "{closure:0:0}"]
 
 -- | Remove branches that PHP evaluates away while validating a constant
 -- expression. PHP folds literal operands of short-circuit operators,
@@ -1145,13 +1183,23 @@ pruneFoldedConstantBranches ctx = pruneExpr ctx
     -- Nested closures and arrow functions have their own @__FUNCTION__@ and
     -- @__METHOD__@ values; switch context before descending into them. Other
     -- expressions stay in the enclosing declaration's context.
-    pruneExpr current expr =
-      let childCtx = case expr of
-            ExprClosure {} -> closureMagicContext current
-            ExprArrowFunction {} -> closureMagicContext current
-            _ -> current
-          expr' = transformExprChildren (pruneExpr childCtx) expr
-      in prune current expr'
+    pruneExpr current expr = case expr of
+      ExprNewAnonClass {} ->
+        -- Members and methods declare their own magic-constant scope; leave
+        -- those comparisons for the per-declaration validation pass.
+        let memberCtx = current
+              { magicClass = Nothing
+              , magicTrait = Nothing
+              , magicFunction = Nothing
+              , magicMethod = Nothing
+              }
+        in prune current (transformExprChildren (pruneExpr memberCtx) expr)
+      _ ->
+        let childCtx = case expr of
+              ExprClosure {} -> closureMagicContext current
+              ExprArrowFunction {} -> closureMagicContext current
+              _ -> current
+        in prune current (transformExprChildren (pruneExpr childCtx) expr)
 
     prune current expr = case expr of
       ExprBinary a op left right
@@ -1556,8 +1604,17 @@ castStringToInt :: BS.ByteString -> Maybe Integer
 castStringToInt bytes = case numericPrefixValue bytes of
   Nothing -> Just 0
   Just (NumericInt n) -> Just n
-  Just (NumericFloat d) -> doubleToInt d
-  Just (NumericOverflowFloat d) -> doubleToInt d
+  Just (NumericFloat d) -> Just (doubleToIntSaturating d)
+  Just (NumericOverflowFloat d) -> Just (doubleToIntSaturating d)
+
+-- | PHP's string-to-integer cast saturates a finite out-of-range value to the
+-- 64-bit integer bounds.
+doubleToIntSaturating :: Double -> Integer
+doubleToIntSaturating d
+  | isNaN d = 0
+  | d >= fromInteger phpIntMax = phpIntMax
+  | d <= fromInteger phpIntMin = phpIntMin
+  | otherwise = truncate d
 
 castStringToFloat :: BS.ByteString -> Maybe Double
 castStringToFloat bytes = Just $ case numericPrefixValue bytes of
@@ -1608,16 +1665,16 @@ powScalar l r = do
     -- | Exact power for any exponent whose result fits in a manageable
     -- integer; beyond 1100 a base of magnitude two or more is already
     -- infinite as a double.
-    powInteger base exponent
-      | exponent == 0 = Just 1
+    powInteger base power
+      | power == 0 = Just 1
       | base == 0 = Just 0
       | base == 1 = Just 1
-      | base == -1 = Just (if even exponent then 1 else -1)
-      | exponent > 1100 = Nothing
-      | otherwise = Just (base ^ exponent)
+      | base == -1 = Just (if even power then 1 else -1)
+      | power > 1100 = Nothing
+      | otherwise = Just (base ^ power)
     -- | PHP's integer power overflow evaluates by repeated squaring in
     -- floating point, which rounds differently from libm @pow@.
-    doublePowInteger base exponent = go 1 (fromInteger base) exponent
+    doublePowInteger base power = go 1 (fromInteger base) power
       where
         go acc _ 0 = acc
         go acc factor e
@@ -1628,6 +1685,9 @@ bitOperand :: ConstScalar -> Maybe Integer
 bitOperand = \case
   CSInt n -> Just n
   CSBool b -> Just (if b then 1 else 0)
+  CSFloat d -> Just (doubleToIntSaturating d)
+  CSNull -> Just 0
+  CSString bytes -> castStringToInt bytes
   _ -> Nothing
 
 bitwiseScalar
@@ -1962,6 +2022,10 @@ compareFiniteFloats x y
 -- | Equality for scalar constants, only where PHP's comparison is unambiguous.
 eqScalar :: ConstScalar -> ConstScalar -> Maybe Bool
 eqScalar (CSArray a) (CSArray b) = eqConstArrays a b
+eqScalar (CSArray a) (CSBool b) = Just (not (null a) == b)
+eqScalar (CSBool a) (CSArray b) = Just (a == not (null b))
+eqScalar (CSArray a) CSNull = Just (null a)
+eqScalar CSNull (CSArray a) = Just (null a)
 eqScalar (CSArray _) _ = Nothing
 eqScalar _ (CSArray _) = Nothing
 eqScalar l r = case (l, r) of
@@ -2067,7 +2131,7 @@ binaryScalar op l r = case op of
   OpPow -> powScalar l r
   OpBitAnd -> bitwiseScalar True (.&.) l r
   OpBitOr -> bitwiseScalar False (.|.) l r
-  OpBitXor -> bitwiseScalar False xor l r
+  OpBitXor -> bitwiseScalar True xor l r
   OpShiftLeft -> shiftLeftScalar l r
   OpShiftRight -> shiftRightScalar l r
   OpConcat -> do
@@ -2133,9 +2197,15 @@ hasDeferredMemberClosure ctx expr =
     || any stmtListHasClosure (statementLists pruned)
   where
     pruned = pruneFoldedConstantBranches ctx expr
+    anonymousClassMagic = ctx
+      { magicClass = Just "class@anonymous"
+      , magicTrait = Nothing
+      , magicFunction = Nothing
+      , magicMethod = Nothing
+      }
     anonClassMemberClosure = \case
       ExprNewAnonClass _ _ _ _ _ _ members ->
-        classMembersHaveClosure (MagicContext (Just "class@anonymous") Nothing Nothing Nothing) members
+        classMembersHaveClosure anonymousClassMagic members
       _ -> False
     statementLists e =
       [ stmts
@@ -2156,16 +2226,22 @@ hasDeferredMemberClosure ctx expr =
       any (\stmt -> getAny (foldStmt (\s -> Any (stmtHasClosure s)) stmt)) stmts
     stmtHasClosure = \case
       StmtClass _ cd ->
-        classMembersHaveClosure (declarationMagic (Just (identName (className cd))) Nothing) (classMembers cd)
+        classMembersHaveClosure (declarationMagic (Just (qualifiedNameText (identName (className cd)))) Nothing) (classMembers cd)
       StmtInterface _ id' ->
-        classMembersHaveClosure (declarationMagic (Just (identName (ifaceName id'))) Nothing) (ifaceMembers id')
+        classMembersHaveClosure (declarationMagic (Just (qualifiedNameText (identName (ifaceName id')))) Nothing) (ifaceMembers id')
       StmtTrait _ td ->
-        classMembersHaveClosure (declarationMagic Nothing (Just (identName (traitName td)))) (traitMembers td)
+        classMembersHaveClosure (declarationMagic Nothing (Just (qualifiedNameText (identName (traitName td))))) (traitMembers td)
       StmtEnum _ ed ->
-        classMembersHaveClosure (declarationMagic (Just (identName (enumName ed))) Nothing) (enumMembers ed)
+        classMembersHaveClosure (declarationMagic (Just (qualifiedNameText (identName (enumName ed)))) Nothing) (enumMembers ed)
       _ -> False
-    declarationMagic classText traitText = MagicContext classText traitText Nothing Nothing
+    declarationMagic classText traitText = ctx
+      { magicClass = classText
+      , magicTrait = traitText
+      , magicFunction = Nothing
+      , magicMethod = Nothing
+      }
     identName (Ident _ name) = name
+    qualifiedNameText = qualifyMagicName (magicNamespace ctx)
     classMembersHaveClosure membersCtx = any (memberHasClosure membersCtx)
     memberHasClosure membersCtx = \case
       MemberConst cd -> any (containsNonStaticClosure membersCtx . snd) (constItems cd)
@@ -2174,19 +2250,23 @@ hasDeferredMemberClosure ctx expr =
       MemberTraitUse _ -> False
       MemberEnumCase _ -> False
 
--- | Whether a surviving constant-expression initializer holds a deferred
--- closure diagnostic: a nested parameter default with a non-static closure,
--- or a class-like declaration whose member initializer has one.
+-- | Whether any supported closure-naming convention leaves a problem.
+-- Accepting the union of PHP 8.2-8.5 means a closure is rejected only when
+-- every version rejects it.
 hasDeferredClosureProblem :: MagicContext -> Expr Span -> Bool
-hasDeferredClosureProblem ctx expr
+hasDeferredClosureProblem ctx expr =
+  all (\name -> hasDeferredClosureProblemWith (ctx { magicClosureName = name }) expr) closureNamingCandidates
+
+hasDeferredClosureProblemWith :: MagicContext -> Expr Span -> Bool
+hasDeferredClosureProblemWith ctx expr
   | not (hasClosureSyntax expr) = False
   | otherwise =
-      any nestedDefaultHasClosure (allParamsExpr pruned)
+      any nestedDefaultHasClosure (paramsWithContextExpr ctx pruned)
         || hasDeferredMemberClosure ctx pruned
   where
     pruned = pruneFoldedConstantBranches ctx expr
-    nestedDefaultHasClosure param =
-      maybe False (containsNonStaticClosure (closureMagicContext ctx)) (paramDefault param)
+    nestedDefaultHasClosure (param, declaringCtx) =
+      maybe False (containsNonStaticClosure declaringCtx) (paramDefault param)
 
 -- | Diagnose a non-static closure in a parameter default. Folded constant
 -- branches are pruned first; nested defaults and deferred member checks are
@@ -2194,12 +2274,150 @@ hasDeferredClosureProblem ctx expr
 paramDefaultProblem :: MagicContext -> Expr Span -> Maybe String
 paramDefaultProblem ctx expr
   | not (hasClosureSyntax expr) = Nothing
-  | containsNonStaticClosure ctx pruned = Just message
-  | hasDeferredClosureProblem ctx pruned = Just message
-  | otherwise = Nothing
+  | any (not . (\name -> paramDefaultProblemWith (ctx { magicClosureName = name }) expr)) closureNamingCandidates = Nothing
+  | otherwise = Just message
+  where
+    message = "Closures in constant expressions must be static"
+
+paramDefaultProblemWith :: MagicContext -> Expr Span -> Bool
+paramDefaultProblemWith ctx expr
+  | not (hasClosureSyntax expr) = False
+  | otherwise = containsNonStaticClosure ctx pruned || hasDeferredClosureProblemWith ctx pruned
   where
     pruned = pruneFoldedConstantBranches ctx expr
-    message = "Closures in constant expressions must be static"
+
+-- | A class constant or property initializer (used by checkMember).
+memberInitializerProblem :: MagicContext -> Expr Span -> Bool
+memberInitializerProblem ctx expr =
+  all (\name ->
+    let current = ctx { magicClosureName = name }
+    in containsNonStaticClosure current expr || hasDeferredClosureProblemWith current expr)
+    closureNamingCandidates
+
+-- | Collect every parameter together with the magic-constant context of the
+-- declaration that owns it. Deferred validation must use each parameter's
+-- declaring scope, not one closure context for all of them.
+paramsWithContextExpr :: MagicContext -> Expr Span -> [(Param Span, MagicContext)]
+paramsWithContextExpr ctx expr = case expr of
+  ExprClosure _ attrs _ _ params _ _ stmts ->
+    let closureCtx = closureMagicContext ctx
+    in concatMap (attrGroupParams ctx) attrs
+       ++ map (\p -> (p, closureCtx)) params
+       ++ concatMap (paramChildParams closureCtx) params
+       ++ concatMap (paramsWithContextStmt closureCtx) stmts
+  ExprArrowFunction _ attrs _ _ params _ body ->
+    let closureCtx = closureMagicContext ctx
+    in concatMap (attrGroupParams ctx) attrs
+       ++ map (\p -> (p, closureCtx)) params
+       ++ concatMap (paramChildParams closureCtx) params
+       ++ paramsWithContextExpr closureCtx body
+  ExprNewAnonClass _ attrs _ args _ _ members ->
+    let anonymousClassMagic = ctx
+          { magicClass = Just "class@anonymous"
+          , magicTrait = Nothing
+          , magicFunction = Nothing
+          , magicMethod = Nothing
+          }
+    in concatMap (attrGroupParams ctx) attrs
+       ++ concatMap (argParams ctx) args
+       ++ concatMap (memberParamContexts ctx anonymousClassMagic) members
+  _ -> exprChildren (paramsWithContextExpr ctx) (paramsWithContextStmt ctx) expr
+
+paramsWithContextStmt :: MagicContext -> Stmt Span -> [(Param Span, MagicContext)]
+paramsWithContextStmt ctx stmt = case stmt of
+  StmtFunction _ fn ->
+    let functionNameText = case funcName fn of Ident _ n -> n
+        declaredName = qualifyMagicName (magicNamespace ctx) functionNameText
+        functionCtx = ctx
+          { magicClass = Nothing
+          , magicTrait = Nothing
+          , magicFunction = Just declaredName
+          , magicMethod = Just declaredName
+          }
+    in concatMap (attrGroupParams ctx) (funcAttrs fn)
+       ++ map (\p -> (p, functionCtx)) (funcParams fn)
+       ++ concatMap (paramChildParams functionCtx) (funcParams fn)
+       ++ concatMap (paramsWithContextStmt functionCtx) (funcBody fn)
+  StmtClass _ cd ->
+    let classCtx = classMagic ctx (identName (className cd))
+    in concatMap (attrGroupParams ctx) (classAttrs cd)
+       ++ concatMap (memberParamContexts ctx classCtx) (classMembers cd)
+  StmtInterface _ iface ->
+    let classCtx = classMagic ctx (identName (ifaceName iface))
+    in concatMap (attrGroupParams ctx) (ifaceAttrs iface)
+       ++ concatMap (memberParamContexts ctx classCtx) (ifaceMembers iface)
+  StmtTrait _ tr ->
+    let traitCtx = ctx
+          { magicClass = Nothing
+          , magicTrait = Just (qualifyMagicName (magicNamespace ctx) (identName (traitName tr)))
+          , magicFunction = Nothing
+          , magicMethod = Nothing
+          }
+    in concatMap (attrGroupParams ctx) (traitAttrs tr)
+       ++ concatMap (memberParamContexts ctx traitCtx) (traitMembers tr)
+  StmtEnum _ en ->
+    let classCtx = classMagic ctx (identName (enumName en))
+    in concatMap (attrGroupParams ctx) (enumAttrs en)
+       ++ concatMap (memberParamContexts ctx classCtx) (enumMembers en)
+  _ -> stmtChildren (paramsWithContextExpr ctx) (paramsWithContextStmt ctx) stmt
+  where
+    identName (Ident _ name) = name
+    classMagic current name = current
+      { magicClass = Just (qualifyMagicName (magicNamespace current) name)
+      , magicTrait = Nothing
+      , magicFunction = Nothing
+      , magicMethod = Nothing
+      }
+
+memberParamContexts :: MagicContext -> MagicContext -> ClassMember Span -> [(Param Span, MagicContext)]
+memberParamContexts outer classCtx = \case
+  MemberMethod md ->
+    let methodNameText = case methodName md of Ident _ n -> n
+        declaredMethod = case magicClass classCtx of
+          Just classNameText -> classNameText <> "::" <> methodNameText
+          Nothing -> methodNameText
+        methodCtx = classCtx
+          { magicFunction = Just methodNameText
+          , magicMethod = Just declaredMethod
+          }
+    in concatMap (attrGroupParams outer) (methodAttrs md)
+       ++ map (\p -> (p, methodCtx)) (methodParams md)
+       ++ concatMap (paramChildParams methodCtx) (methodParams md)
+       ++ maybe [] (concatMap (paramsWithContextStmt methodCtx)) (methodBody md)
+  MemberProperty pd ->
+    concatMap (attrGroupParams classCtx) (propAttrs pd)
+    ++ concatMap (\(_, mVal) -> maybe [] (paramsWithContextExpr classCtx) mVal) (propItems pd)
+    ++ concatMap (hookParams classCtx) (propHooks pd)
+  MemberConst cd ->
+    concatMap (attrGroupParams classCtx) (constAttrs cd)
+    ++ concatMap (paramsWithContextExpr classCtx . snd) (constItems cd)
+  MemberTraitUse _ -> []
+  MemberEnumCase ec ->
+    concatMap (attrGroupParams classCtx) (enumCaseAttrs ec)
+    ++ maybe [] (paramsWithContextExpr classCtx) (enumCaseVal ec)
+
+paramChildParams :: MagicContext -> Param Span -> [(Param Span, MagicContext)]
+paramChildParams ctx param =
+  concatMap (attrGroupParams ctx) (paramAttrs param)
+  ++ maybe [] (paramsWithContextExpr ctx) (paramDefault param)
+  ++ concatMap (hookParams ctx) (paramHooks param)
+
+hookParams :: MagicContext -> PropertyHook Span -> [(Param Span, MagicContext)]
+hookParams ctx hook =
+  concatMap (attrGroupParams ctx) (hookAttrs hook)
+  ++ case hookBody hook of
+       HookExpr e -> paramsWithContextExpr ctx e
+       HookBlock stmts -> concatMap (paramsWithContextStmt ctx) stmts
+       HookAbstract -> []
+
+attrGroupParams :: MagicContext -> AttributeGroup Span -> [(Param Span, MagicContext)]
+attrGroupParams ctx (AttributeGroup _ attrs) = concatMap (attrParams ctx) attrs
+
+attrParams :: MagicContext -> Attribute Span -> [(Param Span, MagicContext)]
+attrParams ctx (Attribute _ _ args) = concatMap (argParams ctx) args
+
+argParams :: MagicContext -> Arg Span -> [(Param Span, MagicContext)]
+argParams ctx (Arg _ _ e _) = paramsWithContextExpr ctx e
 
 -- | Whether a constant expression is @null@; 'Nothing' when it is not a
 -- compile-time constant.
@@ -2245,8 +2463,10 @@ parseFunction = withSpan $ do
   attrs <- M.try (parseAttributes <* keyword_ "function" <* M.notFollowedBy (symbol "("))
   byRef <- (True <$ symbol "&") <|> pure False
   name <- functionIdentifier
+  namespace <- getCurrentNamespace
   let Ident _ functionName = name
-      functionMagic = MagicContext Nothing Nothing (Just functionName) (Just functionName)
+      declaredName = qualifyMagicName namespace functionName
+      functionMagic = MagicContext namespace Nothing Nothing (Just declaredName) (Just declaredName) "{closure}"
   params <- parens (parseParamList (parseParamInContextWithMagic NonConstructorParam functionMagic))
   retType <- parseReturnType
   Flow.checkFunctionReturnType retType
@@ -2411,28 +2631,27 @@ parseClassMemberInContext ctx = do
 -- | Reject members that PHP forbids in the enclosing declaration kind.
 -- Hooked properties are legal in interfaces (PHP 8.4); bare ones are not.
 -- | Magic-constant context of declarations inside @ctx@ (members, not methods).
-magicContextOf :: ClassContext -> MagicContext
-magicContextOf = \case
-  ClassContext name _ _ -> MagicContext (Just name) Nothing Nothing Nothing
-  AnonClassContext _ -> MagicContext (Just "class@anonymous") Nothing Nothing Nothing
-  TraitContext name -> MagicContext Nothing (Just name) Nothing Nothing
-  EnumContext name _ -> MagicContext (Just name) Nothing Nothing Nothing
-  InterfaceContext name -> MagicContext (Just name) Nothing Nothing Nothing
+magicContextOf :: Maybe T.Text -> ClassContext -> MagicContext
+magicContextOf namespace = \case
+  ClassContext name _ _ -> MagicContext namespace (Just (qualifyMagicName namespace name)) Nothing Nothing Nothing "{closure}"
+  AnonClassContext _ -> MagicContext namespace (Just "class@anonymous") Nothing Nothing Nothing "{closure}"
+  TraitContext name -> MagicContext namespace Nothing (Just (qualifyMagicName namespace name)) Nothing Nothing "{closure}"
+  EnumContext name _ -> MagicContext namespace (Just (qualifyMagicName namespace name)) Nothing Nothing Nothing "{closure}"
+  InterfaceContext name -> MagicContext namespace (Just (qualifyMagicName namespace name)) Nothing Nothing Nothing "{closure}"
 
 checkMember :: ClassContext -> ClassMember Span -> Parser ()
 checkMember ctx member = do
   suppressed <- paramDefaultCheckSuppressed
-  let memberMagic = magicContextOf ctx
+  namespace <- getCurrentNamespace
+  let memberMagic = magicContextOf namespace ctx
   case member of
     MemberConst cd
       | any (containsNew . snd) (constItems cd) ->
           forbidden "New expressions are not supported in this context"
-      | not suppressed && (any (containsNonStaticClosure memberMagic . snd) (constItems cd)
-          || any (hasDeferredClosureProblem memberMagic . snd) (constItems cd)) ->
+      | not suppressed && any (memberInitializerProblem memberMagic . snd) (constItems cd) ->
           forbidden "Closures in constant expressions must be static"
     MemberProperty (PropertyDecl _ _ _ _ items _)
-      | not suppressed && (any (maybe False (containsNonStaticClosure memberMagic) . snd) items
-          || any (maybe False (hasDeferredClosureProblem memberMagic) . snd) items) ->
+      | not suppressed && any (maybe False (memberInitializerProblem memberMagic) . snd) items ->
           forbidden "Closures in constant expressions must be static"
     _ -> pure ()
   case (ctx, member) of
@@ -2551,16 +2770,17 @@ parseMethod ctx attrs = withSpan $ do
         | not isCtor = NonConstructorParam
         | isAbs      = AbstractConstructorParam
         | otherwise  = ConstructorParam
+  namespace <- getCurrentNamespace
   let (methodClass, methodTrait) = case ctx of
-        ClassContext cName _ _ -> (Just cName, Nothing)
+        ClassContext cName _ _ -> (Just (qualifyMagicName namespace cName), Nothing)
         AnonClassContext _ -> (Just "class@anonymous", Nothing)
-        TraitContext tName -> (Nothing, Just tName)
-        EnumContext eName _ -> (Just eName, Nothing)
-        InterfaceContext iName -> (Just iName, Nothing)
+        TraitContext tName -> (Nothing, Just (qualifyMagicName namespace tName))
+        EnumContext eName _ -> (Just (qualifyMagicName namespace eName), Nothing)
+        InterfaceContext iName -> (Just (qualifyMagicName namespace iName), Nothing)
       methodMethod = case methodClass of
         Just cName -> cName <> "::" <> nameText
         Nothing -> nameText
-      methodMagic = MagicContext methodClass methodTrait (Just nameText) (Just methodMethod)
+      methodMagic = MagicContext namespace methodClass methodTrait (Just nameText) (Just methodMethod) "{closure}"
   params <- parens (parseParamList (parseParamInContextWithMagic paramCtx methodMagic))
   retType <- parseReturnType
   body <- if isAbs

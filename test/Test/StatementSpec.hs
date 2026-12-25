@@ -2063,6 +2063,48 @@ statementTests = testGroup "Statement & Declaration Specifications"
         , "<?php function f($x = ((float)\"0.5abc\" === 0.5) || function () {}) {}"
         ]
 
+  , testCase "Magic constants, coercions, and parameter scopes (Issue #463)" $ do
+      mapM_ assertParsesOk
+        [ "<?php namespace N; function f($x = (__FUNCTION__ === 'N\\f') || function () {}) {}"
+        , "<?php namespace N; function f($x = (__METHOD__ === 'N\\f') || function () {}) {}"
+        , "<?php namespace N; class C { function m($x = (__METHOD__ === 'N\\C::m') || function () {}) {} }"
+        , "<?php namespace N; class C { function m($x = (__FUNCTION__ === 'm') || function () {}) {} }"
+        , "<?php namespace A { function f($x = (__FUNCTION__ === 'A\\f') || function () {}) {} } namespace { function g($x = (__FUNCTION__ === 'g') || function () {}) {} }"
+        , "<?php function f($x = new class { function g($y = (__FUNCTION__ === 'g') || function () {}) {} }) {}"
+        , "<?php function f($x = static function () { function g($y = (__FUNCTION__ === 'g') || function () {}) {} }) {}"
+        , "<?php $f = function ($x = (__FUNCTION__ === '{closure}') ? 1 : function () {}) {};"
+        , "<?php $f = function ($x = (__FUNCTION__ === '{closure:0:0}') ? 1 : function () {}) {};"
+        , "<?php function f($x = ([] == false) || function () {}) {}"
+        , "<?php function f($x = ([1] == true) || function () {}) {}"
+        , "<?php function f($x = ([] == null) || function () {}) {}"
+        , "<?php function f($x = ([1] != null) || function () {}) {}"
+        , "<?php function f($x = (2.9 << 1) === 4 || function () {}) {}"
+        , "<?php function f($x = ('10' & 3) === 2 || function () {}) {}"
+        , "<?php function f($x = (true & 3) === 1 || function () {}) {}"
+        , "<?php function f($x = (null | 1) === 1 || function () {}) {}"
+        , "<?php function f($x = ('2' << 1) === 4 || function () {}) {}"
+        , "<?php function f($x = ('a' ^ 'ab') === \"\\0\" || function () {}) {}"
+        , "<?php function f($x = ((int) '9223372036854775808' === 9223372036854775807) || function () {}) {}"
+        , "<?php function f($x = ((int) '-9223372036854775809' === (-9223372036854775807 - 1)) || function () {}) {}"
+        , "<?php function f($x = ((int) '1e30' === 9223372036854775807) || function () {}) {}"
+        ]
+      let rejected =
+            [ "<?php namespace N; function f($x = (__FUNCTION__ === 'N\\f') && function () {}) {}"
+            , "<?php namespace N; class C { function m($x = (__FUNCTION__ === 'm') && function () {}) {} }"
+            , "<?php $f = function ($x = (__FUNCTION__ === __FUNCTION__) ? function () {} : 1) {};"
+            , "<?php function f($x = ([1] == false) || function () {}) {}"
+            , "<?php function f($x = ([] == false) && function () {}) {}"
+            , "<?php function f($x = (2.9 << 1) === 4 && function () {}) {}"
+            , "<?php function f($x = ('a' ^ 'ab') === \"\\0\" && function () {}) {}"
+            , "<?php function f($x = ((int) '9223372036854775808' === 9223372036854775807) && function () {}) {}"
+            ]
+      forM_ rejected $ \src ->
+        case parseProgram "test.php" src of
+          Left err ->
+            assertBool ("expected non-static-closure diagnostic for: " ++ show src)
+              (maybe False (T.isInfixOf "Closures in constant expressions must be static") (errorCustom err))
+          Right _ -> assertFailure ("expected non-static-closure rejection for: " ++ show src)
+
   , testCase "Reject untyped readonly properties and constructor promotion (Issue #204)" $ do
       mapM_ assertParsesFail
         [ "<?php class Foo { public readonly $bar; }"

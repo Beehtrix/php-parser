@@ -14,6 +14,8 @@ module Language.PHP.Fold
   , allExprs
   , allParamsExpr
   , allParamsStmt
+  , exprChildren
+  , stmtChildren
   , allVariables
     -- * Transformations (Bottom-up and Top-down)
   , transformExpr
